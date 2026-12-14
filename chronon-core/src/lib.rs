@@ -40,6 +40,7 @@ pub mod router;
 pub mod run_values;
 pub mod sanitize;
 pub mod store;
+pub mod template;
 
 #[cfg(test)]
 mod unit_tests;
@@ -52,9 +53,9 @@ pub use actor_policy::{
 };
 pub use context::{
     ContextFactory, IdentityError, JsonScriptContextFactory, NoOpContextFactory, NoOpScriptContext,
-    ScriptContext,
+    RunControl, RunControlFuture, ScriptContext,
 };
-pub use error::{ChrononError, Result};
+pub use error::{ChrononError, Result, TemplateErrorReason};
 pub use handle::ScriptHandle;
 pub use models::{
     ChildOutcome, ChildSet, Job, JobRevision, Lease, MisfirePolicy, OnBusy, PartitionAssignment,
@@ -70,3 +71,4 @@ pub use run_values::{
 };
 pub use sanitize::{sanitize_error_message, MAX_ERROR_MESSAGE_CHARS};
 pub use store::SchedulerStore;
+pub use template::{fill_new_run, JobShape, Template, RUN_VALUE_NAMES};

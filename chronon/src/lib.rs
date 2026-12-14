@@ -405,7 +405,7 @@ pub mod prelude {
     pub use chronon_executor::{Executor, ExecutorEvent, ScriptDescriptor, ScriptRegistry};
     pub use chronon_runtime::{
         builder, resolve_remote_base_url, Chronon, ChrononBuilder, CoordinatorService,
-        DeploymentShape, JobSummary, RemoteCoordinatorClient,
+        DeploymentShape, JobSummary, RemoteCoordinatorClient, RunControlExt,
     };
     pub use chronon_scheduler::{CronExpr, JobBuilder, Scheduler, SchedulerConfig};
 }
@@ -415,7 +415,7 @@ pub use chronon_core::{ChrononError, Result, ScriptHandle};
 pub use chronon_executor::{ScriptDescriptor, ScriptRegistry};
 pub use chronon_runtime::{
     builder, resolve_remote_base_url, Chronon, ChrononBuilder, CoordinatorService, DeploymentShape,
-    RemoteCoordinatorClient,
+    RemoteCoordinatorClient, RunControlExt,
 };
 pub use chronon_scheduler::{CronExpr, JobBuilder};
 

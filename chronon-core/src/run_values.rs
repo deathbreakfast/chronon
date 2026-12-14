@@ -263,6 +263,30 @@ impl RunValues {
         }
     }
 
+    /// Values for a new top-level run of `job`, enqueued by `trigger`.
+    ///
+    /// Stored on [`Run::run_values_json`] when the run is created.
+    pub fn top_level(run: &Run, job: &Job, trigger: RunTrigger) -> Self {
+        let mut values = Self::from_run(run, job);
+        values.run.trigger = trigger;
+        values
+    }
+
+    /// Values for `next`, a retry of the run these values belong to.
+    ///
+    /// Everything is copied except the run's id, attempt and scheduled time, which come from
+    /// `next`, and the trigger, which becomes [`RunTrigger::Retry`].
+    #[must_use]
+    pub fn retry_of(&self, next: &Run) -> Self {
+        let mut values = self.clone();
+        values.run.id.clone_from(&next.run_id);
+        values.run.attempt = u32::try_from(next.attempt).unwrap_or(1);
+        values.run.scheduled_for = next.scheduled_for;
+        values.run.started_at = None;
+        values.run.trigger = RunTrigger::Retry;
+        values
+    }
+
     /// Decode the values stored on `run`, falling back to [`Self::from_run`] when they are `{}`.
     ///
     /// # Errors
@@ -336,6 +360,24 @@ mod tests {
         });
         run.run_values_json = serde_json::to_value(&values).unwrap();
         assert_eq!(RunValues::for_run(&run, &job).unwrap(), values);
+    }
+
+    #[test]
+    fn top_level_sets_trigger_and_retry_copies_values() {
+        let mut job = Job::new("j", "s");
+        job.schedule_kind = ScheduleKind::Cron;
+        let run = Run::for_job(&job.job_id, "s", Utc::now());
+        let values = RunValues::top_level(&run, &job, RunTrigger::Manual);
+        assert_eq!(values.run.trigger, RunTrigger::Manual);
+
+        let mut next = Run::for_job(&job.job_id, "s", Utc::now());
+        next.attempt = 2;
+        let retried = values.retry_of(&next);
+        assert_eq!(retried.run.id, next.run_id);
+        assert_eq!(retried.run.attempt, 2);
+        assert_eq!(retried.run.trigger, RunTrigger::Retry);
+        assert_eq!(retried.root, values.root);
+        assert_eq!(retried.job, values.job);
     }
 
     #[test]

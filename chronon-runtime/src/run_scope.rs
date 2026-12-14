@@ -1,9 +1,21 @@
-//! Per-run script context: the host's context plus the run's [`RunValues`].
+//! Per-run script context: the host's context plus the run's [`RunValues`] and run control.
 
 use std::sync::Arc;
 
-use chronon_core::{ContextFactory, Result, RunValues, ScriptContext};
-use serde_json::Value;
+use chronon_core::store::SchedulerStore;
+use chronon_core::{
+    ChrononError, ContextFactory, Result, Run, RunControl, RunControlFuture, RunValues,
+    ScriptContext,
+};
+use serde::Serialize;
+use serde_json::{Map, Value};
+use tokio::sync::Mutex;
+
+/// Most keys a run can publish with [`RunControlExt::set_output`].
+pub const MAX_OUTPUT_KEYS: usize = 64;
+
+/// Most bytes a run's outputs can take, serialized as JSON.
+pub const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
 /// Wraps the host's [`ScriptContext`] and answers [`ScriptContext::run`] with the values of the
 /// run being executed.
@@ -29,12 +41,128 @@ use serde_json::Value;
 pub struct RunScope {
     inner: Box<dyn ScriptContext>,
     values: RunValues,
+    outputs: Option<OutputSink>,
 }
 
 impl RunScope {
     /// Wrap `inner` so it reports `values` from [`ScriptContext::run`].
+    ///
+    /// There is no coordinator behind this scope, so [`RunControlExt::set_output`] returns
+    /// [`ChrononError::RunControlUnavailable`]. Use [`Self::with_store`] for that.
     pub fn new(inner: Box<dyn ScriptContext>, values: RunValues) -> Self {
-        Self { inner, values }
+        Self {
+            inner,
+            values,
+            outputs: None,
+        }
+    }
+
+    /// Wrap `inner` for `run`, publishing [`RunControlExt::set_output`] values to `store`.
+    ///
+    /// Outputs start from the run's stored [`Run::outputs_json`].
+    pub fn with_store(
+        inner: Box<dyn ScriptContext>,
+        values: RunValues,
+        store: Arc<dyn SchedulerStore>,
+        run: &Run,
+    ) -> Self {
+        Self {
+            inner,
+            values,
+            outputs: Some(OutputSink::new(store, run)),
+        }
+    }
+}
+
+/// Writes a run's outputs through [`SchedulerStore::set_run_outputs`], enforcing
+/// [`MAX_OUTPUT_KEYS`] and [`MAX_OUTPUT_BYTES`].
+#[derive(Clone)]
+pub(crate) struct OutputSink(Arc<OutputSinkInner>);
+
+struct OutputSinkInner {
+    store: Arc<dyn SchedulerStore>,
+    run_id: String,
+    outputs: Mutex<Map<String, Value>>,
+}
+
+impl OutputSink {
+    pub(crate) fn new(store: Arc<dyn SchedulerStore>, run: &Run) -> Self {
+        let outputs = run.outputs_json.as_object().cloned().unwrap_or_default();
+        Self(Arc::new(OutputSinkInner {
+            store,
+            run_id: run.run_id.clone(),
+            outputs: Mutex::new(outputs),
+        }))
+    }
+}
+
+impl RunControl for OutputSink {
+    fn set_output(&self, key: String, value: Value) -> RunControlFuture {
+        let inner = Arc::clone(&self.0);
+        Box::pin(async move {
+            let mut outputs = inner.outputs.lock().await;
+            let mut next = outputs.clone();
+            next.insert(key, value);
+            if next.len() > MAX_OUTPUT_KEYS {
+                return Err(ChrononError::OutputTooLarge {
+                    run_id: inner.run_id.clone(),
+                    limit: format!("{MAX_OUTPUT_KEYS} keys"),
+                });
+            }
+            let next = Value::Object(next);
+            if serde_json::to_vec(&next)?.len() > MAX_OUTPUT_BYTES {
+                return Err(ChrononError::OutputTooLarge {
+                    run_id: inner.run_id.clone(),
+                    limit: format!("{MAX_OUTPUT_BYTES} bytes"),
+                });
+            }
+            inner.store.set_run_outputs(&inner.run_id, &next).await?;
+            if let Value::Object(map) = next {
+                *outputs = map;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// What a script can do to its own run, called on its context.
+///
+/// ```
+/// use chronon_core::{ChrononError, Result, ScriptContext};
+/// use chronon_runtime::RunControlExt;
+///
+/// async fn parent(ctx: Box<dyn ScriptContext>) -> Result<()> {
+///     // Children read this as `{parent.output.batch}`.
+///     ctx.set_output("batch", "b-7").await?;
+///     Ok(())
+/// }
+/// ```
+pub trait RunControlExt {
+    /// Publish `value` under `key` in the run's outputs, for its children to read as
+    /// `{parent.output.<key>}`.
+    ///
+    /// A run can publish at most [`MAX_OUTPUT_KEYS`] keys and [`MAX_OUTPUT_BYTES`] of JSON;
+    /// setting a key again replaces it. The returned future doesn't borrow the context.
+    ///
+    /// # Errors
+    ///
+    /// - [`ChrononError::OutputTooLarge`] past either limit (nothing is written)
+    /// - [`ChrononError::RunControlUnavailable`] when no coordinator is behind the context
+    /// - [`ChrononError::ParamError`] when `value` doesn't serialize
+    /// - the store's error when the write fails
+    fn set_output(&self, key: impl Into<String>, value: impl Serialize) -> RunControlFuture;
+}
+
+impl RunControlExt for dyn ScriptContext + '_ {
+    fn set_output(&self, key: impl Into<String>, value: impl Serialize) -> RunControlFuture {
+        let Some(control) = self.run_control() else {
+            return Box::pin(async { Err(ChrononError::RunControlUnavailable) });
+        };
+        let key = key.into();
+        match serde_json::to_value(value) {
+            Ok(value) => control.set_output(key, value),
+            Err(e) => Box::pin(async move { Err(e.into()) }),
+        }
     }
 }
 
@@ -50,24 +178,43 @@ impl ScriptContext for RunScope {
     fn run(&self) -> &RunValues {
         &self.values
     }
+
+    fn run_control(&self) -> Option<Arc<dyn RunControl>> {
+        self.outputs
+            .clone()
+            .map(|sink| Arc::new(sink) as Arc<dyn RunControl>)
+    }
 }
 
 /// [`ContextFactory`] for one run: builds the host context and wraps it in a [`RunScope`].
 pub(crate) struct RunScopeFactory {
     inner: Arc<dyn ContextFactory>,
     values: RunValues,
+    outputs: Option<OutputSink>,
 }
 
 impl RunScopeFactory {
-    pub(crate) fn new(inner: Arc<dyn ContextFactory>, values: RunValues) -> Self {
-        Self { inner, values }
+    pub(crate) fn new(
+        inner: Arc<dyn ContextFactory>,
+        values: RunValues,
+        outputs: Option<OutputSink>,
+    ) -> Self {
+        Self {
+            inner,
+            values,
+            outputs,
+        }
     }
 }
 
 impl ContextFactory for RunScopeFactory {
     fn build(&self, actor_json: &Value) -> Result<Box<dyn ScriptContext>> {
         let inner = self.inner.build(actor_json)?;
-        Ok(Box::new(RunScope::new(inner, self.values.clone())))
+        Ok(Box::new(RunScope {
+            inner,
+            values: self.values.clone(),
+            outputs: self.outputs.clone(),
+        }))
     }
 }
 
@@ -98,7 +245,7 @@ mod tests {
     #[test]
     fn factory_wraps_host_context() {
         let (run, values) = values();
-        let factory = RunScopeFactory::new(Arc::new(JsonScriptContextFactory), values);
+        let factory = RunScopeFactory::new(Arc::new(JsonScriptContextFactory), values, None);
         let ctx = factory.build(&json!({"user": "bob"})).unwrap();
         assert_eq!(ctx.run().run.id, run.run_id);
         assert_eq!(ctx.actor_json(), &json!({"user": "bob"}));
@@ -108,10 +255,76 @@ mod tests {
     #[test]
     fn factory_keeps_host_identity_errors() {
         let (_run, values) = values();
-        let factory = RunScopeFactory::new(Arc::new(RejectingFactory), values);
+        let factory = RunScopeFactory::new(Arc::new(RejectingFactory), values, None);
         assert!(matches!(
             factory.build(&json!({})),
             Err(ChrononError::Identity(_))
+        ));
+    }
+
+    async fn scope_with_store() -> (Arc<dyn SchedulerStore>, Run, Box<dyn ScriptContext>) {
+        let store: Arc<dyn SchedulerStore> =
+            Arc::new(chronon_backend_mem::InMemorySchedulerStore::new());
+        let job = Job::new("j", "s");
+        store.upsert_job(&job).await.unwrap();
+        let run = Run::for_job(&job.job_id, "s", Utc::now());
+        store.create_run(&run).await.unwrap();
+        let host = JsonScriptContextFactory.build(&json!({})).unwrap();
+        let values = RunValues::from_run(&run, &job);
+        let ctx: Box<dyn ScriptContext> =
+            Box::new(RunScope::with_store(host, values, Arc::clone(&store), &run));
+        (store, run, ctx)
+    }
+
+    #[tokio::test]
+    async fn set_output_writes_through_the_store() {
+        let (store, run, ctx) = scope_with_store().await;
+        ctx.set_output("batch", "b-7").await.unwrap();
+        ctx.set_output("count", 3).await.unwrap();
+        let stored = store.get_run(&run.run_id).await.unwrap().unwrap();
+        assert_eq!(stored.outputs_json, json!({"batch": "b-7", "count": 3}));
+    }
+
+    #[tokio::test]
+    async fn set_output_refuses_the_65th_key() {
+        let (store, run, ctx) = scope_with_store().await;
+        for i in 0..MAX_OUTPUT_KEYS {
+            ctx.set_output(format!("k{i}"), i).await.unwrap();
+        }
+        ctx.set_output("k0", "replaced").await.unwrap();
+        let err = ctx.set_output("k64", 64).await.unwrap_err();
+        assert!(
+            matches!(err, ChrononError::OutputTooLarge { ref run_id, .. } if *run_id == run.run_id)
+        );
+        let stored = store.get_run(&run.run_id).await.unwrap().unwrap();
+        let outputs = stored.outputs_json.as_object().unwrap();
+        assert_eq!(outputs.len(), MAX_OUTPUT_KEYS);
+        assert_eq!(outputs["k0"], json!("replaced"));
+    }
+
+    #[tokio::test]
+    async fn set_output_refuses_oversized_values() {
+        let (_store, _run, ctx) = scope_with_store().await;
+        let err = ctx
+            .set_output("big", "x".repeat(MAX_OUTPUT_BYTES))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ChrononError::OutputTooLarge { .. }));
+    }
+
+    #[tokio::test]
+    async fn set_output_without_a_coordinator_is_unavailable() {
+        let (_run, values) = values();
+        let host = JsonScriptContextFactory.build(&json!({})).unwrap();
+        let ctx: Box<dyn ScriptContext> = Box::new(RunScope::new(host, values));
+        assert!(matches!(
+            ctx.set_output("k", 1).await,
+            Err(ChrononError::RunControlUnavailable)
+        ));
+        let plain = JsonScriptContextFactory.build(&json!({})).unwrap();
+        assert!(matches!(
+            plain.set_output("k", 1).await,
+            Err(ChrononError::RunControlUnavailable)
         ));
     }
 }

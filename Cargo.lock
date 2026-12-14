@@ -441,10 +441,17 @@ dependencies = [
 name = "chronon-macros"
 version = "0.1.4"
 dependencies = [
+ "chrono",
+ "chronon-core",
+ "chronon-executor",
+ "chronon-runtime",
  "proc-macro2",
  "quote",
+ "serde",
  "serde_json",
  "syn 2.0.119",
+ "tokio",
+ "uf-quark",
 ]
 
 [[package]]

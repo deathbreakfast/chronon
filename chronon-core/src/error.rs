@@ -80,6 +80,35 @@ pub enum ChrononError {
         source: Option<Box<dyn Error + Send + Sync>>,
     },
 
+    /// A job's params template is malformed, names an unknown run value, names one the job's
+    /// shape can't have, or names a value missing when the run is created.
+    ///
+    /// The message names the param and the run value, never a resolved value.
+    #[error("template error in job '{job_id}', param '{param}', run value '{name}': {reason}")]
+    Template {
+        /// Job whose params hold the template (empty when the job is not known yet).
+        job_id: String,
+        /// Path of the param in the params JSON (`tag`, `filter.from`, `ids.0`).
+        param: String,
+        /// Run value name (`child.index`), or the offending text for [`TemplateErrorReason::Malformed`].
+        name: String,
+        /// What went wrong.
+        reason: TemplateErrorReason,
+    },
+
+    /// A run tried to publish more outputs than allowed through `set_output`.
+    #[error("outputs of run '{run_id}' exceed the limit of {limit}")]
+    OutputTooLarge {
+        /// Run publishing the outputs.
+        run_id: String,
+        /// The limit it hit (`64 keys` or `16384 bytes`).
+        limit: String,
+    },
+
+    /// Run control (`set_output`) was called on a context with no coordinator behind it.
+    #[error("run control is not available outside a Chronon worker run")]
+    RunControlUnavailable,
+
     /// Identity / actor reconstruction failed when building script context.
     #[error("identity error: {0}")]
     Identity(String),
@@ -97,6 +126,33 @@ pub enum ChrononError {
         #[source]
         source: Box<dyn Error + Send + Sync>,
     },
+}
+
+/// Why a params template was refused. See [`ChrononError::Template`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemplateErrorReason {
+    /// The name is not in the run-value catalog.
+    Unknown,
+    /// The name exists but the job's shape can't have it (`child.*` on a cron job).
+    NotForShape,
+    /// The name has no value for this run.
+    Missing,
+    /// The placeholder text is not a valid `{name}` (unclosed brace, stray `}`, bad characters).
+    Malformed,
+    /// The value could not be decoded into the bound parameter's type.
+    WrongType,
+}
+
+impl std::fmt::Display for TemplateErrorReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unknown => "unknown run value",
+            Self::NotForShape => "not available for this job's shape",
+            Self::Missing => "no value for this run",
+            Self::Malformed => "malformed placeholder",
+            Self::WrongType => "value does not fit the parameter's type",
+        })
+    }
 }
 
 impl ChrononError {

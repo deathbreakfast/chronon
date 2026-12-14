@@ -39,6 +39,27 @@ mod script_validate;
 /// - `name` attribute is required and must be unique
 /// - Parameters after `ScriptContext` must be simple identifiers
 ///
+/// # Binding run values
+///
+/// `#[bind("name")]` on a parameter fills it from the run's values
+/// (`chronon_core::ScriptContext::run`), decoded to the parameter's type, unless the job's
+/// params have a key with the parameter's name, which wins. Names are listed in
+/// `chronon_core::template::RUN_VALUE_NAMES`; a name the run has no value for fails the run with
+/// `ChrononError::Template`. In the generated params struct a bound field is an `Option`, and
+/// the script's signature metadata records it as `{"type": "u32", "bind": "run.attempt"}`.
+///
+/// ```ignore
+/// #[chronon::script(name = "export_page")]
+/// async fn export_page(
+///     ctx: Box<dyn ScriptContext>,
+///     #[bind("run.attempt")] attempt: u32,
+///     page_size: u32,
+/// ) -> chronon::Result<()> {
+///     let _ = (ctx, attempt, page_size);
+///     Ok(())
+/// }
+/// ```
+///
 /// Boot with `ChrononBuilder::auto_registry()` so inventory discovers the handler. In a
 /// coordinator–worker split, link scripts into **worker** binaries. Prefer
 /// `chronon_core::ScriptHandle` for typed job defaults; see the `chronon` crate getting-started

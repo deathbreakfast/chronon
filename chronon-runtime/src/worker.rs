@@ -20,7 +20,7 @@ use crate::env::env_flag;
 use crate::lease_guard::AbortOnDrop;
 use crate::reclaim::run_reclaim_loop;
 use crate::retry::finalize_failed_run;
-use crate::run_scope::RunScopeFactory;
+use crate::run_scope::{OutputSink, RunScopeFactory};
 
 fn worker_row_id(worker_id: &str) -> String {
     let mut s: String = worker_id
@@ -50,6 +50,7 @@ async fn warn_update_run(
 /// [`ScriptContext::run`](chronon_core::ScriptContext::run) with `run_values`.
 async fn execute_script_catch_panic(
     executor: &Executor,
+    store: &Arc<dyn SchedulerStore>,
     run: &chronon_core::models::Run,
     run_values: RunValues,
     job_name: String,
@@ -62,6 +63,7 @@ async fn execute_script_catch_panic(
     let context_factory: Arc<dyn ContextFactory> = Arc::new(RunScopeFactory::new(
         Arc::clone(&executor.context_factory),
         run_values,
+        Some(OutputSink::new(Arc::clone(store), run)),
     ));
     let telemetry = Arc::clone(&executor.telemetry);
     let run_id_log = run_id.clone();
@@ -202,7 +204,8 @@ async fn worker_slot(
 
             let (status_result, logs) = match job.timeout_ms {
                 Some(ms) if ms > 0 => {
-                    let exec = execute_script_catch_panic(&executor, &run, run_values, job_name);
+                    let exec =
+                        execute_script_catch_panic(&executor, &store, &run, run_values, job_name);
                     match timeout(Duration::from_millis(ms as u64), exec).await {
                         Ok(outcome) => (
                             outcome
@@ -218,7 +221,8 @@ async fn worker_slot(
                 }
                 _ => {
                     let outcome =
-                        execute_script_catch_panic(&executor, &run, run_values, job_name).await;
+                        execute_script_catch_panic(&executor, &store, &run, run_values, job_name)
+                            .await;
                     (
                         outcome
                             .result

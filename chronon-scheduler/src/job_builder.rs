@@ -39,7 +39,8 @@
 
 use chrono::{DateTime, Utc};
 use chronon_core::{
-    ChrononError, Job, MisfirePolicy, OnBusy, Result, RetryPolicy, ScheduleKind, ScriptHandle,
+    ChrononError, Job, JobShape, MisfirePolicy, OnBusy, Result, RetryPolicy, ScheduleKind,
+    ScriptHandle, Template,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -61,6 +62,7 @@ pub struct JobBuilder<P> {
     job_name: Option<String>,
     actor_json: Option<Value>,
     params: Option<P>,
+    params_template: Option<Value>,
     cron_expr: Option<String>,
     timezone: Option<String>,
     run_once_at: Option<DateTime<Utc>>,
@@ -86,6 +88,7 @@ where
             job_name: None,
             actor_json: None,
             params: None,
+            params_template: None,
             cron_expr: None,
             timezone: None,
             run_once_at: None,
@@ -113,6 +116,31 @@ where
     /// should prefer L1 `chronon_coordinator::JobBuilder::with_valence` instead.
     pub fn with_actor_json(mut self, actor_json: Value) -> Self {
         self.actor_json = Some(actor_json);
+        self
+    }
+
+    /// Set the job's params as raw JSON with `{name}` run-value placeholders.
+    ///
+    /// Sets the same [`Job::params_json`](chronon_core::Job::params_json) as `params`, and wins
+    /// over it when both are set. Each run resolves the placeholders when it's created; see
+    /// [`chronon_core::template`]. [`Self::build`] checks the template against the job's shape.
+    ///
+    /// ```
+    /// use chronon_core::ScriptHandle;
+    /// use chronon_scheduler::JobBuilder;
+    /// use serde_json::json;
+    ///
+    /// let handle = ScriptHandle::<serde_json::Value>::new("export");
+    /// let job = JobBuilder::new(&handle)
+    ///     .name("nightly-export")
+    ///     .manual()
+    ///     .params_template(json!({"tag": "{job.name}-{run.attempt}"}))
+    ///     .build()?;
+    /// assert_eq!(job.params_json["tag"], "{job.name}-{run.attempt}");
+    /// # Ok::<(), chronon_core::ChrononError>(())
+    /// ```
+    pub fn params_template(mut self, template: Value) -> Self {
+        self.params_template = Some(template);
         self
     }
 
@@ -236,14 +264,17 @@ where
     /// - [`ChrononError::ParamError`] when [`Self::name`] was not set
     /// - [`ChrononError::InvalidCron`] / [`ChrononError::InvalidTimezone`] when cron fields are invalid
     /// - [`ChrononError::ParamError`] when params fail to serialize
+    /// - [`ChrononError::Template`] when the params hold a malformed `{name}` placeholder, an
+    ///   unknown run value, or one the job's shape can't have
     pub fn build(self) -> Result<Job> {
         let job_name = self
             .job_name
             .ok_or_else(|| ChrononError::ParamError("job name is required".to_string()))?;
 
-        let params_json = match self.params {
-            Some(p) => serde_json::to_value(&p)?,
-            None => Value::Object(serde_json::Map::default()),
+        let params_json = match (self.params_template, self.params) {
+            (Some(template), _) => template,
+            (None, Some(p)) => serde_json::to_value(&p)?,
+            (None, None) => Value::Object(serde_json::Map::default()),
         };
 
         let actor_json = self.actor_json.unwrap_or(Value::Null);
@@ -280,6 +311,7 @@ where
         job.misfire_policy_json = serde_json::to_value(&self.misfire_policy)?;
         job.next_run_at = next_run_at;
         job.current_revision = 1;
+        Template::for_job(&job)?.check(JobShape::of(&job))?;
 
         Ok(job)
     }
@@ -387,6 +419,32 @@ mod tests {
             .build()
             .expect("build");
         assert_eq!(job.params_json["n"], 3);
+    }
+
+    #[test]
+    fn params_template_is_checked_at_build() {
+        let handle = ScriptHandle::<Value>::new("demo");
+        let job = JobBuilder::new(&handle)
+            .name("demo-job")
+            .cron("0 0 * * * *")
+            .expect("cron")
+            .params_template(serde_json::json!({"tag": "{job.name}-{run.attempt}"}))
+            .build()
+            .expect("build");
+        assert_eq!(job.params_json["tag"], "{job.name}-{run.attempt}");
+
+        for bad in ["{child.index}", "{nope}", "{run.attempt"] {
+            let err = JobBuilder::new(&handle)
+                .name("demo-job")
+                .manual()
+                .params_template(serde_json::json!({"i": bad}))
+                .build()
+                .unwrap_err();
+            assert!(
+                matches!(err, ChrononError::Template { ref param, .. } if param == "i"),
+                "{bad}: {err}"
+            );
+        }
     }
 
     #[test]

@@ -17,6 +17,10 @@
 //! `actor_json` ([`RejectExternalPrivilegedActor`](crate::RejectExternalPrivilegedActor)). Hosts should still
 //! implement factories that **fail closed** on other untrusted payloads.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
 use serde_json::Value;
 
 use crate::error::{ChrononError, Result};
@@ -54,6 +58,28 @@ pub trait ScriptContext: Send {
     fn run(&self) -> &RunValues {
         RunValues::detached()
     }
+
+    /// Run control for the run being executed (publishing outputs), when a coordinator is behind
+    /// this context.
+    ///
+    /// Scripts call this through `chronon_runtime::RunControlExt`, not directly. The default
+    /// returns `None`, which `RunControlExt` reports as
+    /// [`ChrononError::RunControlUnavailable`].
+    #[doc(hidden)]
+    fn run_control(&self) -> Option<Arc<dyn RunControl>> {
+        None
+    }
+}
+
+/// Boxed future returned by [`RunControl`] methods.
+pub type RunControlFuture = Pin<Box<dyn Future<Output = Result<()>> + Send + 'static>>;
+
+/// Port behind `chronon_runtime::RunControlExt`: what a run can do to its own run record.
+///
+/// The worker installs one per run; host contexts never implement it.
+pub trait RunControl: Send + Sync {
+    /// Publish `value` under `key` in the run's outputs (`Run::outputs_json`).
+    fn set_output(&self, key: String, value: Value) -> RunControlFuture;
 }
 
 /// Builds a [`ScriptContext`] from JSON captured at enqueue time on the run.

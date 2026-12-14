@@ -31,7 +31,7 @@ use std::sync::Arc;
 use chrono::{Duration, Utc};
 use chronon_core::models::{Job, Run, RunStatus};
 use chronon_core::store::SchedulerStore;
-use chronon_core::{redact_credentials_in_text, sanitize_error_message};
+use chronon_core::{redact_credentials_in_text, sanitize_error_message, RunValues};
 use chronon_telemetry::CapturedLogs;
 use tracing::{info, warn};
 
@@ -96,6 +96,24 @@ pub async fn finalize_failed_run(
     next.placement_json = run.placement_json.clone();
     next.parent_run_id = run.parent_run_id.clone();
     next.root_run_id = run.root_run_id.clone();
+    // Run values were resolved once when the first attempt was created: copy them (with this
+    // attempt's id, number and trigger) and keep the resolved params as they are.
+    let values = RunValues::for_run(&run, job).unwrap_or_else(|e| {
+        warn!(
+            run_id = %run.run_id,
+            error = %e,
+            "stored run values did not decode; rebuilding them from the run row for the retry"
+        );
+        RunValues::from_run(&run, job)
+    });
+    match serde_json::to_value(values.retry_of(&next)) {
+        Ok(values) => next.run_values_json = values,
+        Err(e) => warn!(
+            run_id = %run.run_id,
+            error = %e,
+            "failed to encode run values for retry; the worker will rebuild them"
+        ),
+    }
 
     match store.create_run(&next).await {
         Ok(()) => {
@@ -136,6 +154,29 @@ mod tests {
             max_delay_ms: 10_000,
         });
         job
+    }
+
+    #[tokio::test]
+    async fn retry_copies_run_values_and_resolved_params() {
+        let store: Arc<dyn SchedulerStore> = Arc::new(InMemorySchedulerStore::new());
+        let job = job_with_retries(3, 0);
+        store.upsert_job(&job).await.unwrap();
+        let mut run = Run::for_job(&job.job_id, "script", Utc::now());
+        let values = RunValues::top_level(&run, &job, chronon_core::RunTrigger::Cron);
+        run.run_values_json = serde_json::to_value(&values).unwrap();
+        run.params_json = serde_json::json!({"tag": "retry-job-1"});
+        store.create_run(&run).await.unwrap();
+
+        finalize_failed_run(&store, run.clone(), &job, RunStatus::Failed, "boom", None).await;
+
+        let runs = store.list_runs_for_job(&job.job_id, 10).await.unwrap();
+        let next = runs.iter().find(|r| r.attempt == 2).expect("retry run");
+        assert_eq!(next.params_json, run.params_json);
+        let next_values = RunValues::for_run(next, &job).unwrap();
+        assert_eq!(next_values.run.attempt, 2);
+        assert_eq!(next_values.run.id, next.run_id);
+        assert_eq!(next_values.run.trigger, chronon_core::RunTrigger::Retry);
+        assert_eq!(next_values.root, values.root);
     }
 
     #[tokio::test]
