@@ -10,7 +10,13 @@ publish = false
 workspace = true
 
 [dev-dependencies]
+async-trait = { workspace = true }
+chronon-backend-mem = { workspace = true }
+chronon-backend-sqlite = { workspace = true }
 chronon-bench = { workspace = true }
+chronon-executor = { workspace = true }
+chronon-runtime = { workspace = true }
+tempfile = { workspace = true }
 chronon-testkit = { workspace = true }
 chronon-backend-postgres = { workspace = true }
 chronon-backend-redis = { workspace = true }

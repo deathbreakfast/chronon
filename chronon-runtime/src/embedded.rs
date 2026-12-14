@@ -3,6 +3,7 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+use chronon_core::CursorSources;
 use chronon_executor::Executor;
 use chronon_scheduler::{run_coordinator_tick_loop, Scheduler};
 use chronon_telemetry::TelemetrySink;
@@ -17,6 +18,7 @@ pub async fn run_embedded_loops(
     scheduler: Arc<Scheduler>,
     executor: Arc<Executor>,
     telemetry: Arc<dyn TelemetrySink>,
+    cursor_sources: Arc<CursorSources>,
     shutdown: Arc<Notify>,
 ) {
     scheduler.init_partitions().await;
@@ -45,5 +47,14 @@ pub async fn run_embedded_loops(
         .await;
     });
 
-    run_worker_loop(store, executor, telemetry, pool, instance_id, shutdown).await;
+    run_worker_loop(
+        store,
+        executor,
+        telemetry,
+        cursor_sources,
+        pool,
+        instance_id,
+        shutdown,
+    )
+    .await;
 }

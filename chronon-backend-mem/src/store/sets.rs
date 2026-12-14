@@ -141,6 +141,18 @@ pub(super) fn get_shard_set(
     Ok(store.shard_sets.read().get(set_id).cloned())
 }
 
+pub(super) fn get_shard_set_for_run(
+    store: &InMemorySchedulerStore,
+    parent_run_id: &str,
+) -> Result<Option<ShardSet>> {
+    Ok(store
+        .shard_sets
+        .read()
+        .values()
+        .find(|s| s.parent_run_id == parent_run_id)
+        .cloned())
+}
+
 pub(super) fn update_shard_set(
     store: &InMemorySchedulerStore,
     set: &ShardSet,

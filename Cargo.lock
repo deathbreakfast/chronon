@@ -294,6 +294,7 @@ name = "chronon-axum"
 version = "0.1.4"
 dependencies = [
  "axum",
+ "chrono",
  "chronon-backend-mem",
  "chronon-core",
  "chronon-executor",
@@ -450,6 +451,7 @@ dependencies = [
 name = "chronon-runtime"
 version = "0.1.4"
 dependencies = [
+ "async-trait",
  "chrono",
  "chronon-backend-mem",
  "chronon-core",

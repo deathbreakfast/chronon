@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use chronon_core::store::SchedulerStore;
+use chronon_core::CursorSources;
 use chronon_executor::Executor;
 use chronon_scheduler::Scheduler;
 use tokio::sync::Notify;
@@ -57,6 +58,7 @@ pub struct Chronon {
     pub deployment: DeploymentShape,
     shutdown: Arc<Notify>,
     event_rx: Option<tokio::sync::mpsc::Receiver<chronon_executor::ExecutorEvent>>,
+    cursor_sources: Arc<CursorSources>,
 }
 
 impl Chronon {
@@ -67,8 +69,10 @@ impl Chronon {
         deployment: DeploymentShape,
         shutdown: Arc<Notify>,
         event_rx: tokio::sync::mpsc::Receiver<chronon_executor::ExecutorEvent>,
+        cursor_sources: Arc<CursorSources>,
     ) -> Self {
-        let coordinator = CoordinatorService::new(store.clone());
+        let coordinator =
+            CoordinatorService::new(store.clone()).with_cursor_sources(Arc::clone(&cursor_sources));
         Self {
             store,
             scheduler,
@@ -77,6 +81,7 @@ impl Chronon {
             deployment,
             shutdown,
             event_rx: Some(event_rx),
+            cursor_sources,
         }
     }
 
@@ -145,7 +150,14 @@ impl Chronon {
                 ));
             }
             DeploymentShape::Embedded => {
-                run_embedded_loops(scheduler, executor, telemetry, shutdown).await;
+                run_embedded_loops(
+                    scheduler,
+                    executor,
+                    telemetry,
+                    Arc::clone(&self.cursor_sources),
+                    shutdown,
+                )
+                .await;
             }
             DeploymentShape::CoordinatorOnly => {
                 run_coordinator_loops(scheduler, telemetry, shutdown).await;
@@ -155,6 +167,7 @@ impl Chronon {
                     self.store.clone(),
                     executor,
                     telemetry,
+                    Arc::clone(&self.cursor_sources),
                     pool.clone(),
                     scheduler.instance_id().to_string(),
                     shutdown,

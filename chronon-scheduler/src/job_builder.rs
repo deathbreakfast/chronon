@@ -39,7 +39,8 @@
 
 use chrono::{DateTime, Utc};
 use chronon_core::{
-    ChrononError, Job, MisfirePolicy, Result, RetryPolicy, ScheduleKind, ScriptHandle,
+    ChrononError, Job, MisfirePolicy, OnBusy, Result, RetryPolicy, ScheduleKind, ScriptHandle,
+    Sharding,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -72,6 +73,7 @@ pub struct JobBuilder<P> {
     timeout_ms: Option<i64>,
     retry_policy: RetryPolicy,
     misfire_policy: MisfirePolicy,
+    sharding: Option<Sharding>,
 }
 
 impl<P> JobBuilder<P>
@@ -96,6 +98,7 @@ where
             timeout_ms: None,
             retry_policy: RetryPolicy::default(),
             misfire_policy: MisfirePolicy::default(),
+            sharding: None,
         }
     }
 
@@ -196,6 +199,38 @@ where
         self
     }
 
+    /// Make this a sharded job: each run walks `sharding.cursor` in ranges of
+    /// `rows_per_shard`, one shard run per range, with at most [`Self::concurrency`] shards
+    /// queued or running at once. Sharded jobs always queue when their slots are busy
+    /// ([`OnBusy::Queue`]).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use chronon_core::{Cursor, CursorOrder, OnBusy, OnShardFailure, ScriptHandle, Sharding};
+    /// use chronon_scheduler::JobBuilder;
+    ///
+    /// let handle = ScriptHandle::<()>::new("hash_photos");
+    /// let job = JobBuilder::new(&handle)
+    ///     .name("backfill-photo-hashes")
+    ///     .manual()
+    ///     .concurrency(4)
+    ///     .sharded(Sharding {
+    ///         cursor: Cursor { field: "Photo.id".into(), order: CursorOrder::Ascending },
+    ///         rows_per_shard: 5_000,
+    ///         checkpoint_every: 500,
+    ///         on_shard_failure: OnShardFailure::PauseAfterRetries,
+    ///     })
+    ///     .build()?;
+    /// assert_eq!(job.on_busy, OnBusy::Queue);
+    /// assert_eq!(job.sharding()?.unwrap().rows_per_shard, 5_000);
+    /// # Ok::<(), chronon_core::ChrononError>(())
+    /// ```
+    pub fn sharded(mut self, sharding: Sharding) -> Self {
+        self.sharding = Some(sharding);
+        self
+    }
+
     /// Disable the job (it won't run until enabled).
     pub const fn disabled(mut self) -> Self {
         self.enabled = false;
@@ -209,6 +244,7 @@ where
     /// - [`ChrononError::ParamError`] when [`Self::name`] was not set
     /// - [`ChrononError::InvalidCron`] / [`ChrononError::InvalidTimezone`] when cron fields are invalid
     /// - [`ChrononError::ParamError`] when params fail to serialize
+    /// - [`ChrononError::ParamError`] when a [`Sharding`] has `rows_per_shard` of 0
     pub fn build(self) -> Result<Job> {
         let job_name = self
             .job_name
@@ -252,6 +288,15 @@ where
         job.misfire_policy_json = serde_json::to_value(&self.misfire_policy)?;
         job.next_run_at = next_run_at;
         job.current_revision = 1;
+        if let Some(sharding) = &self.sharding {
+            if sharding.rows_per_shard == 0 {
+                return Err(ChrononError::ParamError(
+                    "rows_per_shard must be at least 1".to_string(),
+                ));
+            }
+            job.set_sharding(sharding);
+            job.on_busy = OnBusy::Queue;
+        }
 
         Ok(job)
     }
@@ -371,5 +416,42 @@ mod tests {
             panic!("expected InvalidCron");
         };
         assert!(matches!(err, ChrononError::InvalidCron(_)));
+    }
+
+    fn photo_sharding(rows_per_shard: u32) -> Sharding {
+        Sharding {
+            cursor: chronon_core::Cursor {
+                field: "Photo.id".into(),
+                order: chronon_core::CursorOrder::Descending,
+            },
+            rows_per_shard,
+            checkpoint_every: 100,
+            on_shard_failure: chronon_core::OnShardFailure::Stop,
+        }
+    }
+
+    #[test]
+    fn sharded_stores_settings_and_queues() {
+        let handle = ScriptHandle::<()>::new("hash_photos");
+        let job = JobBuilder::new(&handle)
+            .name("backfill")
+            .manual()
+            .sharded(photo_sharding(5_000))
+            .build()
+            .unwrap();
+        assert_eq!(job.on_busy, OnBusy::Queue);
+        assert_eq!(job.sharding().unwrap(), Some(photo_sharding(5_000)));
+    }
+
+    #[test]
+    fn sharded_rejects_zero_rows_per_shard() {
+        let handle = ScriptHandle::<()>::new("hash_photos");
+        let err = JobBuilder::new(&handle)
+            .name("backfill")
+            .manual()
+            .sharded(photo_sharding(0))
+            .build()
+            .unwrap_err();
+        assert!(matches!(err, ChrononError::ParamError(_)));
     }
 }

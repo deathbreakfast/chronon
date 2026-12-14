@@ -19,6 +19,7 @@ use serde_json::Value;
 ///
 /// let set = ShardSet::new("parent-run", "job-1", "id", json!(0), 1_000);
 /// assert_eq!(set.next_start, json!(0));
+/// assert_eq!(set.first, json!(0));
 /// assert_eq!(set.checkpoints_json, json!({}));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +32,11 @@ pub struct ShardSet {
     pub job_id: String,
     /// Field the cursor walks (for example `id`).
     pub cursor_field: String,
+    /// Where the walk began: the start of shard 0. Shard `i` starts at
+    /// `first + i * rows_per_shard` (minus, for a descending cursor). Rows stored before this
+    /// field existed load as `null`.
+    #[serde(default)]
+    pub first: Value,
     /// Start of the next shard to hand out.
     pub next_start: Value,
     /// Where the walk stops; `None` walks until a shard comes back short.
@@ -59,6 +65,7 @@ impl ShardSet {
             parent_run_id: parent_run_id.into(),
             job_id: job_id.into(),
             cursor_field: cursor_field.into(),
+            first: start.clone(),
             next_start: start,
             end: None,
             rows_per_shard,

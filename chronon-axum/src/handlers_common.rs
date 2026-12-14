@@ -47,7 +47,8 @@ pub fn chronon_status(err: &ChrononError) -> StatusCode {
         | ChrononError::InvalidCron(_)
         | ChrononError::InvalidTimezone(_)
         | ChrononError::ParamError(_)
-        | ChrononError::Identity(_) => StatusCode::BAD_REQUEST,
+        | ChrononError::Identity(_)
+        | ChrononError::Cursor { .. } => StatusCode::BAD_REQUEST,
         ChrononError::ScriptMismatch { .. } | ChrononError::JobNameTaken { .. } => {
             StatusCode::CONFLICT
         }

@@ -155,6 +155,19 @@ impl SchedulerStore for InMemorySchedulerStore {
         sets::get_shard_set(self, set_id)
     }
 
+    async fn get_shard_set_for_run(&self, parent_run_id: &str) -> Result<Option<ShardSet>> {
+        sets::get_shard_set_for_run(self, parent_run_id)
+    }
+
+    async fn list_runs_for_set(
+        &self,
+        set_id: &str,
+        after: Option<&RunKey>,
+        limit: usize,
+    ) -> Result<Vec<Run>> {
+        runs::list_runs_for_set(self, set_id, after, limit)
+    }
+
     async fn update_shard_set(&self, set: &ShardSet, expected_next_start: &Value) -> Result<bool> {
         sets::update_shard_set(self, set, expected_next_start)
     }

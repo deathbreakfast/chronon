@@ -111,8 +111,8 @@ pub use auth::{
     StaticTokenAdminAuth, REQUIRE_ADMIN_AUTH_ENV,
 };
 pub use dto::{
-    JobActionRequest, JobResponse, ListJobsQuery, ListRunsQuery, RunResponse, ScheduleKindDto,
-    ScriptResponse, UpsertJobRequest,
+    JobActionRequest, JobResponse, ListJobsQuery, ListRunsQuery, ListShardRunsQuery, RunResponse,
+    ScheduleKindDto, ScriptResponse, ShardRunResponse, ShardSetResponse, UpsertJobRequest,
 };
 pub use handlers_common::ApiResponse;
 pub use state::{ChrononState, ChrononStateBuilder, HttpUpsertActorProvider};
@@ -144,6 +144,8 @@ where
         .route("/jobs/{id}/revisions", get(handlers::get_job_revisions))
         .route("/runs", get(handlers::list_runs))
         .route("/runs/{id}", get(handlers::get_run))
+        .route("/runs/{id}/shard-set", get(handlers::get_shard_set))
+        .route("/shard-sets/{id}/runs", get(handlers::list_shard_runs))
         .route("/scripts", get(handlers::list_scripts))
 }
 

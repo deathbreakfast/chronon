@@ -11,13 +11,14 @@ use axum::{
 };
 
 use chronon_core::{
-    ActorJsonPolicy, ChrononError, EnqueueTrust, Job, RejectExternalPrivilegedActor, ScheduleKind,
-    MAX_LIST_LIMIT,
+    ActorJsonPolicy, ChrononError, EnqueueTrust, Job, RejectExternalPrivilegedActor, RunKey,
+    ScheduleKind, MAX_LIST_LIMIT,
 };
 
 use crate::auth::RequireAdmin;
 use crate::dto::{
-    JobActionRequest, JobResponse, ListJobsQuery, ListRunsQuery, RunResponse, UpsertJobRequest,
+    JobActionRequest, JobResponse, ListJobsQuery, ListRunsQuery, ListShardRunsQuery, RunResponse,
+    ShardRunResponse, ShardSetResponse, UpsertJobRequest,
 };
 use crate::handlers_common::{chronon_err, ApiResponse};
 use crate::state::ChrononState;
@@ -331,6 +332,56 @@ pub async fn get_run(
     match state.coordinator.get_run(&run_id).await {
         Ok(Some(run)) => (StatusCode::OK, Json(ApiResponse::ok(run.into()))),
         Ok(None) => chronon_err(&ChrononError::RunNotFound(run_id)),
+        Err(e) => chronon_err(&e),
+    }
+}
+
+/// `GET /runs/{id}/shard-set` — progress of the shard set a run belongs to (the sharded
+/// parent run or one of its shards); 404 when the run has no shard set.
+pub async fn get_shard_set(
+    _admin: RequireAdmin,
+    State(state): State<ChrononState>,
+    Path(run_id): Path<String>,
+) -> (StatusCode, Json<ApiResponse<ShardSetResponse>>) {
+    match state.coordinator.get_shard_set(&run_id).await {
+        Ok(Some(summary)) => (StatusCode::OK, Json(ApiResponse::ok(summary.into()))),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(ApiResponse::err(format!("no shard set for run {run_id}"))),
+        ),
+        Err(e) => chronon_err(&e),
+    }
+}
+
+/// `GET /shard-sets/{id}/runs` — one page of a shard set's runs, newest first.
+pub async fn list_shard_runs(
+    _admin: RequireAdmin,
+    State(state): State<ChrononState>,
+    Path(set_id): Path<String>,
+    Query(query): Query<ListShardRunsQuery>,
+) -> (StatusCode, Json<ApiResponse<Vec<ShardRunResponse>>>) {
+    let after = match (query.after_scheduled_for, query.after_run_id) {
+        (Some(scheduled_for), Some(run_id)) => Some(RunKey {
+            scheduled_for,
+            run_id,
+        }),
+        (None, None) => None,
+        _ => {
+            return chronon_err(&ChrononError::ParamError(
+                "after_scheduled_for and after_run_id go together".into(),
+            ))
+        }
+    };
+    let limit = clamp_list_limit(query.limit);
+    match state
+        .coordinator
+        .list_shard_runs(&set_id, after.as_ref(), limit)
+        .await
+    {
+        Ok(runs) => (
+            StatusCode::OK,
+            Json(ApiResponse::ok(runs.into_iter().map(Into::into).collect())),
+        ),
         Err(e) => chronon_err(&e),
     }
 }

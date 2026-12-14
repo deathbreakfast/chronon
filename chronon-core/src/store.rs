@@ -313,6 +313,28 @@ pub trait SchedulerStore: Send + Sync {
         unsupported("get_shard_set")
     }
 
+    /// The shard set started by `parent_run_id`, if any.
+    async fn get_shard_set_for_run(&self, parent_run_id: &str) -> Result<Option<ShardSet>> {
+        let _ = parent_run_id;
+        unsupported("get_shard_set_for_run")
+    }
+
+    /// Keyset listing of the runs whose [`Run::child_set_id`] is `set_id` (a child or shard set).
+    ///
+    /// # Contract
+    ///
+    /// Same order and paging rules as [`Self::list_runs_after`]: `scheduled_for` descending, then
+    /// `run_id` descending, and only runs that sort strictly after `after`.
+    async fn list_runs_for_set(
+        &self,
+        set_id: &str,
+        after: Option<&RunKey>,
+        limit: usize,
+    ) -> Result<Vec<Run>> {
+        let _ = (set_id, after, limit);
+        unsupported("list_runs_for_set")
+    }
+
     /// Replace a shard set's `next_start`, `end`, `rows_per_shard` and `paused`, but only if
     /// its stored `next_start` still equals `expected_next_start`.
     ///

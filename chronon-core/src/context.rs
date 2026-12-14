@@ -17,6 +17,9 @@
 //! `actor_json` ([`RejectExternalPrivilegedActor`](crate::RejectExternalPrivilegedActor)). Hosts should still
 //! implement factories that **fail closed** on other untrusted payloads.
 
+use std::sync::Arc;
+
+use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::error::{ChrononError, Result};
@@ -54,6 +57,25 @@ pub trait ScriptContext: Send {
     fn run(&self) -> &RunValues {
         RunValues::detached()
     }
+
+    /// Controls for the run being executed, such as shard checkpoints.
+    ///
+    /// The worker's wrapper answers this for shard runs; scripts reach it through
+    /// `chronon_runtime::RunControlExt`. The default is `None`, so host contexts don't need to
+    /// implement it.
+    fn run_control(&self) -> Option<Arc<dyn RunControl>> {
+        None
+    }
+}
+
+/// Run-level actions a script can take while it runs.
+///
+/// Implemented by the runtime; scripts call it through `chronon_runtime::RunControlExt`.
+#[async_trait]
+pub trait RunControl: Send + Sync {
+    /// Save `value` as the current shard's checkpoint. A retry of the shard starts with
+    /// `shard.resume_from` set to the last saved value.
+    async fn checkpoint(&self, value: Value) -> Result<()>;
 }
 
 /// Builds a [`ScriptContext`] from JSON captured at enqueue time on the run.

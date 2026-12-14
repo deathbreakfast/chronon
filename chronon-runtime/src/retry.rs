@@ -40,6 +40,9 @@ use tracing::{info, warn};
 /// Applies optional [`CapturedLogs`] to the failed run before update. Does **not** retry
 /// `Canceled` or `Success` (callers must only pass [`RunStatus::Failed`] or
 /// [`RunStatus::Timeout`]).
+///
+/// The retry keeps the run's place in a child or shard set (`child_set_id`, `child_index`) and
+/// its stored run values. Returns `true` when a retry run was queued.
 pub async fn finalize_failed_run(
     store: &Arc<dyn SchedulerStore>,
     mut run: Run,
@@ -47,7 +50,7 @@ pub async fn finalize_failed_run(
     status: RunStatus,
     error: impl Into<String>,
     logs: Option<CapturedLogs>,
-) {
+) -> bool {
     let message = sanitize_error_message(&redact_credentials_in_text(&error.into()));
     match status {
         RunStatus::Timeout => run.timeout(message.clone()),
@@ -68,7 +71,7 @@ pub async fn finalize_failed_run(
             error = %e,
             "failed to persist terminal run before retry decision"
         );
-        return;
+        return false;
     }
 
     let policy = job.retry_policy();
@@ -79,7 +82,7 @@ pub async fn finalize_failed_run(
             max_attempts = policy.max_attempts,
             "retry policy exhausted or disabled; no further attempt"
         );
-        return;
+        return false;
     }
 
     let delay_ms = policy.delay_ms_after(run.attempt) as i64;
@@ -96,6 +99,9 @@ pub async fn finalize_failed_run(
     next.placement_json = run.placement_json.clone();
     next.parent_run_id = run.parent_run_id.clone();
     next.root_run_id = run.root_run_id.clone();
+    next.child_set_id = run.child_set_id.clone();
+    next.child_index = run.child_index;
+    next.run_values_json = run.run_values_json.clone();
 
     match store.create_run(&next).await {
         Ok(()) => {
@@ -106,6 +112,7 @@ pub async fn finalize_failed_run(
                 delay_ms,
                 "enqueued retry run"
             );
+            true
         }
         Err(e) => {
             warn!(
@@ -114,6 +121,7 @@ pub async fn finalize_failed_run(
                 error = %e,
                 "failed to create retry run"
             );
+            false
         }
     }
 }
@@ -253,6 +261,31 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_keeps_shard_link_and_reports_it() {
+        let store: Arc<dyn SchedulerStore> = Arc::new(InMemorySchedulerStore::new());
+        let job = job_with_retries(1, 0);
+        store.upsert_job(&job).await.unwrap();
+
+        let mut run = Run::for_job(&job.job_id, "script", Utc::now());
+        run.child_set_id = Some("set-1".into());
+        run.child_index = Some(3);
+        run.run_values_json = serde_json::json!({"shard": {"index": 3}});
+        store.create_run(&run).await.unwrap();
+
+        assert!(finalize_failed_run(&store, run.clone(), &job, RunStatus::Failed, "x", None).await);
+        let runs = store.list_runs_for_job(&job.job_id, 10).await.unwrap();
+        let next = runs.iter().find(|r| r.run_id != run.run_id).unwrap();
+        assert_eq!(next.child_set_id.as_deref(), Some("set-1"));
+        assert_eq!(next.child_index, Some(3));
+        assert_eq!(next.run_values_json, run.run_values_json);
+
+        // Second attempt has no retry left.
+        assert!(
+            !finalize_failed_run(&store, next.clone(), &job, RunStatus::Failed, "x", None).await
         );
     }
 }

@@ -90,6 +90,29 @@ pub(super) fn list_runs_after(
     Ok(runs)
 }
 
+pub(super) fn list_runs_for_set(
+    store: &InMemorySchedulerStore,
+    set_id: &str,
+    after: Option<&RunKey>,
+    limit: usize,
+) -> Result<Vec<Run>> {
+    let mut runs: Vec<_> = store
+        .runs
+        .read()
+        .values()
+        .filter(|r| r.child_set_id.as_deref() == Some(set_id))
+        .filter(|r| {
+            after.is_none_or(|k| {
+                (r.scheduled_for, r.run_id.as_str()) < (k.scheduled_for, k.run_id.as_str())
+            })
+        })
+        .cloned()
+        .collect();
+    sort_newest_first(&mut runs);
+    runs.truncate(limit);
+    Ok(runs)
+}
+
 /// `scheduled_for` descending, then `run_id` descending (matches the SQL `ORDER BY`).
 fn sort_newest_first(runs: &mut [Run]) {
     runs.sort_by(|a, b| {
