@@ -26,6 +26,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+chrono = { workspace = true }
 chronon-backend-mem = { workspace = true }
 chronon-telemetry = { workspace = true }
 http-body-util = "0.1"
