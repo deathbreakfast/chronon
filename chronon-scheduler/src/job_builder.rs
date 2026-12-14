@@ -39,7 +39,7 @@
 
 use chrono::{DateTime, Utc};
 use chronon_core::{
-    ChrononError, Job, MisfirePolicy, Result, RetryPolicy, ScheduleKind, ScriptHandle,
+    ChrononError, Job, MisfirePolicy, OnBusy, Result, RetryPolicy, ScheduleKind, ScriptHandle,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -69,6 +69,7 @@ pub struct JobBuilder<P> {
     pool: Option<String>,
     region: Option<String>,
     concurrency: i32,
+    on_busy: OnBusy,
     timeout_ms: Option<i64>,
     retry_policy: RetryPolicy,
     misfire_policy: MisfirePolicy,
@@ -93,6 +94,7 @@ where
             pool: None,
             region: None,
             concurrency: 1,
+            on_busy: OnBusy::default(),
             timeout_ms: None,
             retry_policy: RetryPolicy::default(),
             misfire_policy: MisfirePolicy::default(),
@@ -173,8 +175,33 @@ where
     }
 
     /// Set maximum concurrent runs.
+    ///
+    /// Enforced when a worker claims a run: a queued run of a full job waits until a run
+    /// of the same job finishes.
     pub const fn concurrency(mut self, max: i32) -> Self {
         self.concurrency = max;
+        self
+    }
+
+    /// Set what happens when every slot is busy: a tick or Run now finds
+    /// [`Self::concurrency`] runs already going. Defaults to [`OnBusy::Skip`].
+    ///
+    /// ```
+    /// use chronon_core::{OnBusy, ScriptHandle};
+    /// use chronon_scheduler::JobBuilder;
+    ///
+    /// let handle = ScriptHandle::<()>::new("sync");
+    /// let job = JobBuilder::new(&handle)
+    ///     .name("sync")
+    ///     .manual()
+    ///     .concurrency(2)
+    ///     .on_busy(OnBusy::Queue)
+    ///     .build()
+    ///     .unwrap();
+    /// assert_eq!(job.on_busy, OnBusy::Queue);
+    /// ```
+    pub const fn on_busy(mut self, on_busy: OnBusy) -> Self {
+        self.on_busy = on_busy;
         self
     }
 
@@ -247,6 +274,7 @@ where
         job.actor_json = actor_json;
         job.params_json = params_json;
         job.concurrency = self.concurrency;
+        job.on_busy = self.on_busy;
         job.timeout_ms = self.timeout_ms;
         job.retry_policy_json = serde_json::to_value(&self.retry_policy)?;
         job.misfire_policy_json = serde_json::to_value(&self.misfire_policy)?;
@@ -278,6 +306,26 @@ mod tests {
         assert_eq!(job.cron_expr.as_deref(), Some("0 0 * * * *"));
         assert!(job.next_run_at.is_some());
         assert!(job.actor_json.is_null());
+    }
+
+    #[test]
+    fn build_on_busy_round_trips() {
+        let handle = ScriptHandle::<()>::new("busy");
+        let default = JobBuilder::new(&handle)
+            .name("busy-default")
+            .manual()
+            .build()
+            .expect("build");
+        assert_eq!(default.on_busy, OnBusy::Skip);
+        for on_busy in [OnBusy::Skip, OnBusy::QueueOne, OnBusy::Queue] {
+            let job = JobBuilder::new(&handle)
+                .name("busy")
+                .manual()
+                .on_busy(on_busy)
+                .build()
+                .expect("build");
+            assert_eq!(job.on_busy, on_busy);
+        }
     }
 
     #[test]

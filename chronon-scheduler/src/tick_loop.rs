@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use chronon_core::models::{Job, MisfirePolicy, Run, ScheduleKind};
+use chronon_core::models::{Job, MisfirePolicy, OnBusy, Run, RunStatus, ScheduleKind};
 use chronon_core::store::SchedulerStore;
 use chronon_core::Result;
 use chronon_telemetry::TelemetrySink;
@@ -23,9 +23,56 @@ use crate::partitioning::{self, job_execution_pool_id};
 /// bounds how late a new job can fire.
 const MAX_IDLE_SLEEP: Duration = Duration::from_secs(1);
 
-async fn count_active_runs(store: &Arc<dyn SchedulerStore>, job_id: &str) -> Result<i32> {
-    let runs = store.list_runs_for_job(job_id, 10_000).await?;
-    Ok(runs.iter().filter(|r| r.status.is_active()).count() as i32)
+/// Queued runs of `job_id`, counting at most `cap`.
+async fn queued_runs(store: &Arc<dyn SchedulerStore>, job_id: &str, cap: usize) -> Result<i64> {
+    let queued = store
+        .list_runs_after(Some(job_id), Some(RunStatus::Queued), None, cap)
+        .await?;
+    Ok(queued.len() as i64)
+}
+
+/// Whether a due job's tick is held back by [`Job::on_busy`]. The claim check is what limits
+/// how many runs go at once; this only decides whether the tick adds a run to the queue.
+///
+/// - [`OnBusy::Skip`]: hold when queued, claimed and running runs already fill
+///   [`Job::concurrency`] (the tick loop's behaviour before `on_busy` existed). Records
+///   `chronon.tick.skipped_busy`.
+/// - [`OnBusy::QueueOne`]: hold while a run of the job is already queued.
+/// - [`OnBusy::Queue`]: never hold.
+async fn held_by_on_busy(
+    store: &Arc<dyn SchedulerStore>,
+    telemetry: &Arc<dyn TelemetrySink>,
+    job: &Job,
+) -> Result<bool> {
+    match job.on_busy {
+        OnBusy::Queue => Ok(false),
+        OnBusy::QueueOne => Ok(queued_runs(store, &job.job_id, 1).await? > 0),
+        OnBusy::Skip => {
+            let limit = i64::from(job.concurrency);
+            let cap = usize::try_from(job.concurrency.max(1)).unwrap_or(1);
+            let active = store.count_active_runs_for_job(&job.job_id).await?
+                + queued_runs(store, &job.job_id, cap).await?;
+            if active < limit {
+                return Ok(false);
+            }
+            tracing::info!(
+                event = "chronon.tick.skipped_busy",
+                job_id = %job.job_id,
+                active,
+                limit,
+                "tick skipped: every slot of the job is busy"
+            );
+            telemetry.log_event(
+                "chronon.tick.skipped_busy",
+                &[
+                    ("job_id", &job.job_id),
+                    ("active", &active.to_string()),
+                    ("limit", &limit.to_string()),
+                ],
+            );
+            Ok(true)
+        }
+    }
 }
 
 fn cron_next_run_at(job: &Job, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
@@ -120,13 +167,24 @@ async fn enqueue_due_job(
         return Ok(false);
     };
 
-    let active_count = count_active_runs(store, job_id).await.unwrap_or(0);
-    if active_count >= job.concurrency {
+    let held = match held_by_on_busy(store, telemetry, &job).await {
+        Ok(held) => held,
+        Err(e) => {
+            // Enqueue anyway: the claim check still keeps the job within its limit.
+            warn!(
+                job_id = %job_id,
+                error = %e,
+                "failed to read run counts for on_busy; enqueuing"
+            );
+            false
+        }
+    };
+    if held {
         if let Err(e) = store.release_job_tick_claim(job_id).await {
             warn!(
                 job_id = %job_id,
                 error = %e,
-                "failed to release job tick claim at concurrency limit"
+                "failed to release job tick claim while the job is busy"
             );
         }
         return Ok(false);
@@ -283,6 +341,125 @@ mod misfire_tests {
             max_misfire_window_secs: 60,
         };
         assert!(!should_enqueue_for_misfire(past, now, &policy));
+    }
+}
+
+#[cfg(test)]
+mod on_busy_tests {
+    use super::*;
+    use chronon_backend_mem::InMemorySchedulerStore;
+    use chronon_telemetry::RecordingSink;
+
+    struct Fixture {
+        store: Arc<dyn SchedulerStore>,
+        sink: RecordingSink,
+        telemetry: Arc<dyn TelemetrySink>,
+        job: Job,
+    }
+
+    /// A due cron job with `concurrency` 1, `on_busy`, and runs in `statuses`.
+    async fn fixture(on_busy: OnBusy, statuses: &[RunStatus]) -> Fixture {
+        let store: Arc<dyn SchedulerStore> = Arc::new(InMemorySchedulerStore::new());
+        let mut job = Job::new("busy-job", "test_script");
+        job.schedule_kind = ScheduleKind::Cron;
+        job.cron_expr = Some("* * * * *".to_string());
+        job.next_run_at = Some(Utc::now());
+        job.on_busy = on_busy;
+        store.upsert_job(&job).await.unwrap();
+        for status in statuses {
+            let mut run = Run::for_job(&job.job_id, &job.script_name, Utc::now());
+            run.status = *status;
+            store.create_run(&run).await.unwrap();
+        }
+        let sink = RecordingSink::new();
+        let telemetry: Arc<dyn TelemetrySink> = Arc::new(sink.clone());
+        Fixture {
+            store,
+            sink,
+            telemetry,
+            job,
+        }
+    }
+
+    impl Fixture {
+        async fn tick(&self) -> bool {
+            enqueue_due_job(&self.store, &self.telemetry, "test", &self.job.job_id)
+                .await
+                .unwrap()
+        }
+
+        async fn runs(&self, status: RunStatus) -> usize {
+            self.store
+                .list_runs_for_job(&self.job.job_id, 100)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.status == status)
+                .count()
+        }
+
+        fn skipped_busy_events(&self) -> usize {
+            self.sink
+                .events()
+                .iter()
+                .filter(|e| e.schema == "chronon.tick.skipped_busy")
+                .count()
+        }
+    }
+
+    #[tokio::test]
+    async fn skip_skips_tick_when_full_and_records_it() {
+        let f = fixture(OnBusy::Skip, &[RunStatus::Running]).await;
+        assert!(!f.tick().await);
+        assert_eq!(f.runs(RunStatus::Queued).await, 0);
+        assert_eq!(f.skipped_busy_events(), 1);
+        let event = &f.sink.events()[0];
+        assert_eq!(event.fields["active"], "1");
+        assert_eq!(event.fields["limit"], "1");
+        // The tick claim is released, so the next tick looks again.
+        assert!(f
+            .store
+            .get_job(&f.job.job_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .claim_lease_until
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn skip_counts_a_queued_run_against_the_limit() {
+        let f = fixture(OnBusy::Skip, &[RunStatus::Queued]).await;
+        assert!(!f.tick().await);
+        assert_eq!(f.runs(RunStatus::Queued).await, 1);
+        assert_eq!(f.skipped_busy_events(), 1);
+    }
+
+    #[tokio::test]
+    async fn skip_enqueues_when_a_slot_is_free() {
+        let f = fixture(OnBusy::Skip, &[RunStatus::Success]).await;
+        assert!(f.tick().await);
+        assert_eq!(f.runs(RunStatus::Queued).await, 1);
+        assert_eq!(f.skipped_busy_events(), 0);
+    }
+
+    #[tokio::test]
+    async fn queue_one_queues_one_run_then_holds() {
+        let f = fixture(OnBusy::QueueOne, &[RunStatus::Running]).await;
+        assert!(f.tick().await, "full job: one run waits");
+        assert_eq!(f.runs(RunStatus::Queued).await, 1);
+        assert!(!f.tick().await, "a run is already waiting");
+        assert_eq!(f.runs(RunStatus::Queued).await, 1);
+        assert_eq!(f.skipped_busy_events(), 0);
+    }
+
+    #[tokio::test]
+    async fn queue_always_enqueues() {
+        let f = fixture(OnBusy::Queue, &[RunStatus::Running, RunStatus::Queued]).await;
+        assert!(f.tick().await);
+        assert!(f.tick().await);
+        assert_eq!(f.runs(RunStatus::Queued).await, 3);
+        assert_eq!(f.skipped_busy_events(), 0);
     }
 }
 

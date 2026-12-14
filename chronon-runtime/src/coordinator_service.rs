@@ -228,7 +228,8 @@ impl CoordinatorService {
 
     /// Enqueue an immediate run using the job's stored `params_json`.
     ///
-    /// Returns the new `run_id`. Errors with [`ChrononError::JobNotFound`] when missing.
+    /// Returns the new `run_id`. The run waits as `Queued` until the job has a free slot
+    /// ([`Job::concurrency`](chronon_core::Job::concurrency)).
     ///
     /// Manual jobs ([`ScheduleKind::Manual`]) are never due for the tick loop; use this
     /// (or HTTP `POST /jobs/run_now`) to trigger them. Works for any schedule kind.
@@ -254,11 +255,24 @@ impl CoordinatorService {
     /// ```
     ///
     /// Runnable sample: `cargo run -p uf-chronon --example run_now --features mem`.
+    ///
+    /// # Errors
+    ///
+    /// - [`ChrononError::JobNotFound`] when no job has `job_id`.
+    /// - [`ChrononError::Busy`] when every slot of the job is taken and its
+    ///   [`Job::on_busy`](chronon_core::Job::on_busy) is
+    ///   [`OnBusy::Skip`](chronon_core::OnBusy::Skip). With `QueueOne` or `Queue` the run is
+    ///   enqueued and waits for a slot.
+    /// - Store errors from reading the job, counting its runs, or creating the run.
     pub async fn run_now(&self, job_id: &str) -> Result<String> {
         self.run_now_with_params(job_id, None).await
     }
 
     /// Enqueue an immediate run, optionally overriding params JSON.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::run_now`].
     pub async fn run_now_with_params(
         &self,
         job_id: &str,
@@ -273,6 +287,10 @@ impl CoordinatorService {
     /// When `actor_override` is `Some`, it is written onto the run (user-triggered
     /// enqueue). When `None`, the job's stored `actor_json` is used (autonomous /
     /// default jobs typically System).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::run_now`].
     pub async fn run_now_with_params_and_actor(
         &self,
         job_id: &str,
@@ -282,6 +300,7 @@ impl CoordinatorService {
         let Some(job) = self.store.get_job(job_id).await? else {
             return Err(ChrononError::JobNotFound(job_id.to_string()));
         };
+        crate::claim::check_run_now(&self.store, &job).await?;
         let now = Utc::now();
         let mut run = Run::for_job(&job.job_id, &job.script_name, now);
         run.actor_json = actor_override.unwrap_or_else(|| job.actor_json.clone());
@@ -319,6 +338,74 @@ mod tests {
         svc.upsert_job(job.clone()).await.unwrap();
         let run_id = svc.run_now(&job.job_id).await.unwrap();
         assert_ne!(run_id, "");
+    }
+
+    /// A manual job with `concurrency` 1 and one run already claimed by `w1`.
+    async fn full_job(svc: &CoordinatorService, on_busy: chronon_core::OnBusy) -> Job {
+        let mut job = Job::new(format!("full-{on_busy:?}"), "noop");
+        job.schedule_kind = chronon_core::ScheduleKind::Manual;
+        job.on_busy = on_busy;
+        svc.upsert_job(job.clone()).await.unwrap();
+        svc.run_now(&job.job_id).await.unwrap();
+        let claimed = svc
+            .store()
+            .claim_next_queued("general", "w1", Utc::now(), 60)
+            .await
+            .unwrap();
+        assert!(claimed.is_some());
+        job
+    }
+
+    #[tokio::test]
+    async fn run_now_on_full_skip_job_is_busy_sad() {
+        let svc = CoordinatorService::new(Arc::new(InMemorySchedulerStore::new()));
+        let job = full_job(&svc, chronon_core::OnBusy::Skip).await;
+        let err = svc.run_now(&job.job_id).await.unwrap_err();
+        assert!(
+            matches!(err, ChrononError::Busy { ref job_id, active: 1, limit: 1 } if *job_id == job.job_id),
+            "{err:?}"
+        );
+        assert_eq!(
+            svc.store()
+                .list_runs_for_job(&job.job_id, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn run_now_on_full_queue_job_waits_for_slot_happy() {
+        for on_busy in [chronon_core::OnBusy::Queue, chronon_core::OnBusy::QueueOne] {
+            let svc = CoordinatorService::new(Arc::new(InMemorySchedulerStore::new()));
+            let job = full_job(&svc, on_busy).await;
+            let store = svc.store();
+            let waiting = svc.run_now(&job.job_id).await.unwrap();
+            assert!(
+                store
+                    .claim_next_queued("general", "w2", Utc::now(), 60)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "the queued run must wait while the slot is taken"
+            );
+            let mut first = store
+                .list_runs_for_job(&job.job_id, 10)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|r| r.status == RunStatus::Claimed)
+                .unwrap();
+            first.complete();
+            store.update_run(&first).await.unwrap();
+            let claimed = store
+                .claim_next_queued("general", "w2", Utc::now(), 60)
+                .await
+                .unwrap()
+                .expect("slot freed");
+            assert_eq!(claimed.run_id, waiting);
+        }
     }
 
     #[tokio::test]

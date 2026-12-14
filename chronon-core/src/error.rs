@@ -58,6 +58,18 @@ pub enum ChrononError {
         existing_job_id: String,
     },
 
+    /// Run now was refused: every slot of the job is taken and its
+    /// [`Job::on_busy`](crate::models::Job::on_busy) is [`OnBusy::Skip`](crate::models::OnBusy::Skip).
+    #[error("job '{job_id}' is busy: {active} of {limit} runs are going")]
+    Busy {
+        /// The job that is full.
+        job_id: String,
+        /// Claimed and running runs of the job when the request was refused.
+        active: i64,
+        /// The job's [`Job::concurrency`](crate::models::Job::concurrency).
+        limit: i32,
+    },
+
     /// Underlying storage backend failed or returned an unexpected condition.
     #[error("storage error: {message}")]
     StorageError {

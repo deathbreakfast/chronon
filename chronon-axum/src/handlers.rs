@@ -93,6 +93,7 @@ pub async fn upsert_job(
     job.timezone = req.timezone.clone();
     job.params_json = req.params.clone();
     job.concurrency = req.concurrency;
+    job.on_busy = req.on_busy;
     job.timeout_ms = req.timeout_ms;
     if let Some(ref actor) = req.actor_json {
         if !actor.is_null() {
