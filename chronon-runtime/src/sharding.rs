@@ -39,7 +39,7 @@ const SET_PAGE: usize = 500;
 const MAX_CAS_ATTEMPTS: usize = 64;
 
 /// Progress of one shard set, as shown on a sharded run's page.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShardSetSummary {
     /// The stored set.
     pub set: ShardSet,
@@ -445,8 +445,8 @@ fn shard_run(view: &SetView, index: u32, start: i64, end: i64) -> Result<Run> {
         Some(i32::try_from(index).map_err(|e| ChrononError::Internal(e.to_string()))?);
     run.actor_json = parent.actor_json.clone();
     run.params_json = parent.params_json.clone();
-    run.pool_id = parent.pool_id.clone();
-    run.placement_json = parent.placement_json.clone();
+    run.pool_id.clone_from(&parent.pool_id);
+    run.placement_json.clone_from(&parent.placement_json);
 
     let mut values = RunValues::from_run(&run, job);
     values.run.trigger = RunTrigger::Shard;
@@ -700,20 +700,19 @@ pub(crate) async fn summary_for_run(
     store: &Arc<dyn SchedulerStore>,
     run_id: &str,
 ) -> Result<Option<ShardSetSummary>> {
-    let set = match store.get_shard_set_for_run(run_id).await? {
-        Some(set) => set,
-        None => {
-            let Some(run) = store.get_run(run_id).await? else {
-                return Ok(None);
-            };
-            let Some(set_id) = run.child_set_id else {
-                return Ok(None);
-            };
-            let Some(set) = store.get_shard_set(&set_id).await? else {
-                return Ok(None);
-            };
-            set
-        }
+    let set = if let Some(set) = store.get_shard_set_for_run(run_id).await? {
+        set
+    } else {
+        let Some(run) = store.get_run(run_id).await? else {
+            return Ok(None);
+        };
+        let Some(set_id) = run.child_set_id else {
+            return Ok(None);
+        };
+        let Some(set) = store.get_shard_set(&set_id).await? else {
+            return Ok(None);
+        };
+        set
     };
     let Some(view) = SetView::load(store, &set.set_id).await? else {
         return Ok(None);
