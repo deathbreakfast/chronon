@@ -633,12 +633,14 @@ pub(crate) async fn resume_set(store: &Arc<dyn SchedulerStore>, set_id: &str) ->
             )));
         }
     }
-    let before = set_paused(store, set_id, false)
-        .await?
-        .ok_or_else(|| set_not_found(set_id))?;
-    if before.paused {
+    // Queue the failed shards while the set is still paused: once it isn't, a finishing shard
+    // could settle the parent as Failed before they're back in flight.
+    if set.paused {
         requeue_failed(store, set_id).await?;
     }
+    set_paused(store, set_id, false)
+        .await?
+        .ok_or_else(|| set_not_found(set_id))?;
     fill(store, set_id).await
 }
 
