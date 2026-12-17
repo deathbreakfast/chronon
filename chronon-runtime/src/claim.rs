@@ -110,7 +110,10 @@ pub(crate) async fn report_waiting(
             "runs are waiting for a slot"
         );
     }
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "waiting is a run count capped at WAITING_SCAN_CAP, well inside f64's exact range"
+    )]
     telemetry.record_gauge(
         RUNS_WAITING_FOR_SLOT,
         &[("job_name", job.job_name.as_str())],
