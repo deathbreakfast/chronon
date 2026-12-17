@@ -128,7 +128,7 @@ impl RunControl for OutputSink {
 /// What a script can do to its own run, called on its context.
 ///
 /// ```
-/// use chronon_core::{ChrononError, Result, ScriptContext};
+/// use chronon_core::{Result, ScriptContext};
 /// use chronon_runtime::RunControlExt;
 ///
 /// async fn parent(ctx: Box<dyn ScriptContext>) -> Result<()> {
