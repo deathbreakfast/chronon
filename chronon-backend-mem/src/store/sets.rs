@@ -172,6 +172,23 @@ pub(super) fn update_shard_set(
     Ok(true)
 }
 
+pub(super) fn advance_shard_set(
+    store: &InMemorySchedulerStore,
+    set_id: &str,
+    expected_next_start: &Value,
+    next_start: &Value,
+) -> Result<bool> {
+    let mut sets = store.shard_sets.write();
+    let Some(stored) = sets.get_mut(set_id) else {
+        return Ok(false);
+    };
+    if stored.paused || stored.next_start != *expected_next_start {
+        return Ok(false);
+    }
+    stored.next_start.clone_from(next_start);
+    Ok(true)
+}
+
 pub(super) fn set_shard_checkpoint(
     store: &InMemorySchedulerStore,
     set_id: &str,

@@ -168,6 +168,15 @@ impl SchedulerStore for InMemorySchedulerStore {
         runs::list_runs_for_set(self, set_id, after, limit)
     }
 
+    async fn advance_shard_set(
+        &self,
+        set_id: &str,
+        expected_next_start: &Value,
+        next_start: &Value,
+    ) -> Result<bool> {
+        sets::advance_shard_set(self, set_id, expected_next_start, next_start)
+    }
+
     async fn update_shard_set(&self, set: &ShardSet, expected_next_start: &Value) -> Result<bool> {
         sets::update_shard_set(self, set, expected_next_start)
     }

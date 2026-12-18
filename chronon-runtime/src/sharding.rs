@@ -411,10 +411,13 @@ pub(crate) async fn fill(store: &Arc<dyn SchedulerStore>, set_id: &str) -> Resul
         let Some((index, start, end)) = view.walk.cut(view.next_start) else {
             return Ok(());
         };
-        let mut next = view.set.clone();
-        next.next_start = json!(end);
-        if !store.update_shard_set(&next, &view.set.next_start).await? {
-            // Another worker took this range; look again.
+        // Moves only next_start, and only while the set is unpaused, so a pause that landed
+        // since the load isn't undone.
+        if !store
+            .advance_shard_set(set_id, &view.set.next_start, &json!(end))
+            .await?
+        {
+            // Another worker took this range, or the set was paused; look again.
             continue;
         }
         let run = shard_run(&view, index, start, end)?;
@@ -979,6 +982,28 @@ mod tests {
         assert_eq!(second.child_index, Some(1));
         f.finish(second, true).await;
         assert_eq!(f.parent_status().await, RunStatus::Success);
+    }
+
+    #[tokio::test]
+    async fn claim_after_a_pause_is_refused_and_keeps_the_pause() {
+        let mut f = fixture(Some((1, 100)), 10, 1, OnShardFailure::Continue).await;
+        let set = f.start().await.expect("set");
+        // A worker loaded the set unpaused, then a pause landed before its claim.
+        let stale = SetView::load(&f.store, &set.set_id).await.unwrap().unwrap();
+        assert!(!stale.set.paused);
+        pause_set(&f.store, &set.set_id).await.unwrap();
+        let claimed = f
+            .store
+            .advance_shard_set(&set.set_id, &stale.set.next_start, &json!(21))
+            .await
+            .unwrap();
+        assert!(!claimed);
+        let after = f.store.get_shard_set(&set.set_id).await.unwrap().unwrap();
+        assert!(after.paused);
+        assert_eq!(after.next_start, stale.set.next_start);
+        // And the hand-out itself stays put while paused.
+        fill(&f.store, &set.set_id).await.unwrap();
+        assert_eq!(f.runs(&set).await.len(), 1);
     }
 
     #[tokio::test]

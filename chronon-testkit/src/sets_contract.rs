@@ -15,6 +15,7 @@ pub async fn run_child_shard_contract(store: &dyn SchedulerStore) -> Result<()> 
     child_set_rolls_back_when_a_run_fails(store).await?;
     record_child_result_counts_and_settles(store).await?;
     shard_set_compare_and_set(store).await?;
+    shard_set_advance_respects_pause(store).await?;
     shard_checkpoints_merge(store).await?;
     shard_set_for_run_and_set_runs(store).await?;
     run_outputs_survive_update_run(store).await?;
@@ -269,6 +270,50 @@ async fn shard_set_compare_and_set(store: &dyn SchedulerStore) -> Result<()> {
     assert!(
         !store
             .update_shard_set(&ShardSet::new("p", "j", "id", json!(1), 1), &json!(1))
+            .await?
+    );
+    Ok(())
+}
+
+async fn shard_set_advance_respects_pause(store: &dyn SchedulerStore) -> Result<()> {
+    let mut set = ShardSet::new(
+        "contract-advance-parent",
+        "contract-advance-job",
+        "id",
+        json!(0),
+        10,
+    );
+    set.end = Some(json!(99));
+    store.create_shard_set(&set).await?;
+
+    assert!(
+        store
+            .advance_shard_set(&set.set_id, &json!(0), &json!(10))
+            .await?
+    );
+    // A stale claim loses.
+    assert!(
+        !store
+            .advance_shard_set(&set.set_id, &json!(0), &json!(10))
+            .await?
+    );
+
+    // Pause, then a claim that read the set before the pause must not go through or unpause it.
+    let mut paused = store.get_shard_set(&set.set_id).await?.expect("shard set");
+    paused.paused = true;
+    assert!(store.update_shard_set(&paused, &json!(10)).await?);
+    assert!(
+        !store
+            .advance_shard_set(&set.set_id, &json!(10), &json!(20))
+            .await?
+    );
+    let after = store.get_shard_set(&set.set_id).await?.expect("shard set");
+    assert!(after.paused);
+    assert_eq!(after.next_start, json!(10));
+    assert_eq!(after.end, Some(json!(99)));
+    assert!(
+        !store
+            .advance_shard_set("missing-set", &json!(0), &json!(1))
             .await?
     );
     Ok(())

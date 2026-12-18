@@ -6,10 +6,12 @@ use serde_json::Value;
 
 /// A sharded job's walk over a cursor field, one range (shard) per run.
 ///
-/// `next_start` is where the next shard begins. Writers move it with
-/// [`SchedulerStore::update_shard_set`](crate::SchedulerStore::update_shard_set), which only
-/// succeeds when the stored value still equals the one they read. Shards record progress in
-/// `checkpoints_json`, an object keyed by shard index.
+/// `next_start` is where the next shard begins. The hand-out claims a range with
+/// [`SchedulerStore::advance_shard_set`](crate::SchedulerStore::advance_shard_set), which only
+/// succeeds when the stored value still equals the one it read and the set isn't paused;
+/// `paused` is changed with
+/// [`SchedulerStore::update_shard_set`](crate::SchedulerStore::update_shard_set). Shards
+/// record progress in `checkpoints_json`, an object keyed by shard index.
 ///
 /// # Examples
 ///

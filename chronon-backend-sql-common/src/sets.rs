@@ -239,6 +239,23 @@ pub(crate) async fn update_shard_set(
     Ok(rows > 0)
 }
 
+pub(crate) async fn advance_shard_set(
+    store: &SqlSchedulerStore,
+    set_id: &str,
+    expected_next_start: &Value,
+    next_start: &Value,
+) -> Result<bool> {
+    let next = encode_json(next_start)?;
+    let expected = encode_json(expected_next_start)?;
+    let sql = bind_sql(
+        store.dialect,
+        "UPDATE chronon_shard_set SET next_start = ?
+         WHERE set_id = ? AND next_start = ? AND paused = 0",
+    );
+    let rows = sql_execute_rows!(store, &sql, |q| q.bind(&next).bind(set_id).bind(&expected))?;
+    Ok(rows > 0)
+}
+
 pub(crate) async fn set_shard_checkpoint(
     store: &SqlSchedulerStore,
     set_id: &str,

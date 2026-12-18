@@ -240,6 +240,17 @@ macro_rules! delegate_scheduler_store {
                 self.$field.list_runs_for_set(set_id, after, limit).await
             }
 
+            async fn advance_shard_set(
+                &self,
+                set_id: &str,
+                expected_next_start: &$crate::__JsonValue,
+                next_start: &$crate::__JsonValue,
+            ) -> ::chronon_core::Result<bool> {
+                self.$field
+                    .advance_shard_set(set_id, expected_next_start, next_start)
+                    .await
+            }
+
             async fn update_shard_set(
                 &self,
                 set: &::chronon_core::models::ShardSet,

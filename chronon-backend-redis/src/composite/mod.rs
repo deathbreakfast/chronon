@@ -280,6 +280,17 @@ impl SchedulerStore for PostgresRedisSchedulerStore {
         self.sql.list_runs_for_set(set_id, after, limit).await
     }
 
+    async fn advance_shard_set(
+        &self,
+        set_id: &str,
+        expected_next_start: &Value,
+        next_start: &Value,
+    ) -> Result<bool> {
+        self.sql
+            .advance_shard_set(set_id, expected_next_start, next_start)
+            .await
+    }
+
     async fn update_shard_set(&self, set: &ShardSet, expected_next_start: &Value) -> Result<bool> {
         self.sql.update_shard_set(set, expected_next_start).await
     }
