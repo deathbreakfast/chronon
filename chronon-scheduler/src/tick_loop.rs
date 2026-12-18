@@ -7,7 +7,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use chronon_core::models::{Job, MisfirePolicy, OnBusy, Run, RunStatus, ScheduleKind};
 use chronon_core::store::SchedulerStore;
-use chronon_core::Result;
+use chronon_core::{fill_new_run, Result, RunTrigger};
 use chronon_telemetry::TelemetrySink;
 use tokio::sync::Notify;
 use tokio::time::sleep;
@@ -139,6 +139,32 @@ async fn skip_due_job(
     Ok(false)
 }
 
+/// The run a tick enqueues for `job`: run values filled and params resolved.
+///
+/// A params template that doesn't resolve (say, saved before templates were checked) gives a
+/// failed run that says why, instead of a run with half-filled params.
+fn new_tick_run(job: &Job, scheduled_for: DateTime<Utc>) -> Run {
+    let mut run = Run::for_job(&job.job_id, &job.script_name, scheduled_for);
+    run.actor_json = job.actor_json.clone();
+    run.pool_id = Some(job_execution_pool_id(job));
+    let trigger = if job.schedule_kind == ScheduleKind::RunOnce {
+        RunTrigger::RunOnce
+    } else {
+        RunTrigger::Cron
+    };
+    if let Err(e) = fill_new_run(&mut run, job, trigger, &job.params_json) {
+        warn!(
+            job_id = %job.job_id,
+            run_id = %run.run_id,
+            error = %e,
+            "job params template did not resolve; creating the run as failed"
+        );
+        run.params_json = job.params_json.clone();
+        run.fail(e.to_string());
+    }
+    run
+}
+
 async fn enqueue_due_job(
     store: &Arc<dyn SchedulerStore>,
     telemetry: &Arc<dyn TelemetrySink>,
@@ -228,10 +254,7 @@ async fn enqueue_due_job(
         }
     }
 
-    let mut run = Run::for_job(&job.job_id, &job.script_name, scheduled_for);
-    run.actor_json = job.actor_json.clone();
-    run.params_json = job.params_json.clone();
-    run.pool_id = Some(job_execution_pool_id(&job));
+    let run = new_tick_run(&job, scheduled_for);
 
     let run_id = run.run_id.clone();
     if let Err(e) = store.create_run(&run).await {
@@ -506,6 +529,48 @@ mod idle_sleep_tests {
             .expect("idle tick should wake within MAX_IDLE_SLEEP")
             .unwrap();
         assert_eq!(result.due_count, 0);
+    }
+
+    #[tokio::test]
+    async fn tick_stores_run_values_and_resolved_params() {
+        let store: Arc<dyn SchedulerStore> = Arc::new(InMemorySchedulerStore::new());
+        let mut job = cron_job("tagged-job", Utc::now());
+        job.params_json = serde_json::json!({"tag": "{job.name}-{run.attempt}", "n": 1});
+        store.upsert_job(&job).await.unwrap();
+        let scheduler = embedded_scheduler(Arc::clone(&store)).await;
+
+        let result = scheduler.tick_once().await.unwrap();
+        assert_eq!(result.enqueued, 1);
+        let runs = store.list_runs_for_job(&job.job_id, 10).await.unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0].params_json,
+            serde_json::json!({"tag": "tagged-job-1", "n": 1})
+        );
+        let values = chronon_core::RunValues::for_run(&runs[0], &job).unwrap();
+        assert_eq!(values.run.id, runs[0].run_id);
+        assert_eq!(values.run.trigger, RunTrigger::Cron);
+        assert_eq!(values.job.name, "tagged-job");
+    }
+
+    #[tokio::test]
+    async fn tick_fails_run_whose_template_does_not_resolve() {
+        let store: Arc<dyn SchedulerStore> = Arc::new(InMemorySchedulerStore::new());
+        let mut job = cron_job("stale-template", Utc::now());
+        // Saved straight to the store, so never checked: no child values on a cron run.
+        job.params_json = serde_json::json!({"i": "{child.index}"});
+        store.upsert_job(&job).await.unwrap();
+        let scheduler = embedded_scheduler(Arc::clone(&store)).await;
+
+        scheduler.tick_once().await.unwrap();
+        let runs = store.list_runs_for_job(&job.job_id, 10).await.unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, chronon_core::RunStatus::Failed);
+        let message = runs[0].error_json.as_ref().unwrap()["message"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(message.contains("child.index"), "{message}");
     }
 
     #[tokio::test]

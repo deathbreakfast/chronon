@@ -270,6 +270,37 @@ async fn upsert_job_invalid_cron() {
 }
 
 #[tokio::test]
+async fn upsert_job_rejects_bad_params_template() {
+    for params in [
+        serde_json::json!({"i": "{child.index}"}),
+        serde_json::json!({"i": "{nope}"}),
+        serde_json::json!({"i": "{run.attempt"}),
+    ] {
+        let app = test_app(test_state());
+        let body = serde_json::json!({
+            "job_name": "j1",
+            "script_name": "test_script",
+            "cron_expr": "0 0 * * * *",
+            "params": params,
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/jobs/upsert")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{params}");
+        let parsed: ApiResponse<JobResponse> = json_body(resp).await;
+        assert!(parsed.error.unwrap().contains("template error"));
+    }
+}
+
+#[tokio::test]
 async fn list_jobs_ok() {
     let state = test_state();
     seed_job(&state, "listed").await;

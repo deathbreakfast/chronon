@@ -34,5 +34,5 @@ pub use builder::{builder, ChrononBuilder, DeploymentShape};
 pub use coordinator_service::CoordinatorService;
 pub use remote_client::{resolve_remote_base_url, JobSummary, RemoteCoordinatorClient};
 pub use retry::finalize_failed_run;
-pub use run_scope::RunScope;
+pub use run_scope::{RunControlExt, RunScope, MAX_OUTPUT_BYTES, MAX_OUTPUT_KEYS};
 pub use runtime::Chronon;

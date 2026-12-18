@@ -5,7 +5,7 @@ use std::sync::Arc;
 use chrono::Utc;
 use chronon_core::models::{Job, JobRevision, Run, RunKey, RunStatus, ScheduleKind};
 use chronon_core::store::SchedulerStore;
-use chronon_core::{ChrononError, Result};
+use chronon_core::{fill_new_run, ChrononError, JobShape, Result, RunTrigger, Template};
 use chronon_scheduler::{job_execution_pool_id, partition_hash_i64_for_job_id, CronExpr};
 use serde_json::Value;
 
@@ -65,7 +65,9 @@ impl CoordinatorService {
 
     /// Insert or update a job, computing partition hash and next cron fire time when needed.
     ///
-    /// Appends a [`JobRevision`] when `current_revision` changes.
+    /// Appends a [`JobRevision`] when `current_revision` changes. The job's params are checked
+    /// as a [`Template`]: a malformed placeholder, an unknown run value, or one the job's
+    /// [`JobShape`] can't have fails the save with [`ChrononError::Template`].
     ///
     /// # Examples
     ///
@@ -100,6 +102,7 @@ impl CoordinatorService {
             }
         }
         job.updated_at = Utc::now();
+        Template::for_job(&job)?.check(JobShape::of(&job))?;
 
         if let Some(existing) = self.store.get_job(&job.job_id).await? {
             if existing.script_name != job.script_name {
@@ -284,6 +287,10 @@ impl CoordinatorService {
 
     /// Enqueue an immediate run with optional params and actor snapshot overrides.
     ///
+    /// The run's values are filled ([`RunTrigger::Manual`]) and stored, and the params (the
+    /// override or the job's) are resolved against them as a [`Template`]. A params template
+    /// naming a value the run doesn't have fails with [`ChrononError::Template`].
+    ///
     /// When `actor_override` is `Some`, it is written onto the run (user-triggered
     /// enqueue). When `None`, the job's stored `actor_json` is used (autonomous /
     /// default jobs typically System).
@@ -304,7 +311,8 @@ impl CoordinatorService {
         let now = Utc::now();
         let mut run = Run::for_job(&job.job_id, &job.script_name, now);
         run.actor_json = actor_override.unwrap_or_else(|| job.actor_json.clone());
-        run.params_json = params_override.unwrap_or_else(|| job.params_json.clone());
+        let params = params_override.unwrap_or_else(|| job.params_json.clone());
+        fill_new_run(&mut run, &job, RunTrigger::Manual, &params)?;
         run.pool_id = Some(job_execution_pool_id(&job));
         let run_id = run.run_id.clone();
         self.store.create_run(&run).await?;

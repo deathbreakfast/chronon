@@ -22,3 +22,13 @@ syn = { version = "2.0", features = ["full", "extra-traits"] }
 quote = "1.0"
 proc-macro2 = "1.0"
 serde_json = { workspace = true }
+
+[dev-dependencies]
+chrono = { workspace = true }
+chronon-core = { workspace = true }
+chronon-executor = { workspace = true }
+chronon-runtime = { workspace = true }
+quark = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }

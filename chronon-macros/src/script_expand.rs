@@ -5,7 +5,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use syn::spanned::Spanned;
 use syn::{Attribute, Expr, ExprLit, ItemFn, Lit, LitStr, Meta, Pat, PatType, Signature};
 
-use crate::script_attrs::ScriptAttrs;
+use crate::script_attrs::{take_bind, ScriptAttrs, ScriptParam};
 use crate::script_validate::collect_script_params;
 
 pub(crate) fn to_pascal_case(s: &str) -> String {
@@ -26,8 +26,11 @@ pub(crate) fn expand_script(attrs: &ScriptAttrs, input: &ItemFn) -> syn::Result<
     let fn_vis = &input.vis;
     let fn_block = &input.block;
     let fn_attrs = &input.attrs;
-    let fn_sig = &input.sig;
-    let params = collect_script_params(fn_sig)?;
+    let params = collect_script_params(&input.sig)?
+        .into_iter()
+        .map(take_bind)
+        .collect::<syn::Result<Vec<ScriptParam>>>()?;
+    let fn_sig = &strip_binds(&input.sig, &params);
     let (signature_json, signature_hash) = build_signature_metadata(&params)?;
 
     let fn_name_pascal = to_pascal_case(&fn_name.to_string());
@@ -83,6 +86,15 @@ pub(crate) fn expand_script(attrs: &ScriptAttrs, input: &ItemFn) -> syn::Result<
     })
 }
 
+/// `sig` with every `#[bind]` attribute removed from its parameters.
+fn strip_binds(sig: &Signature, params: &[ScriptParam]) -> Signature {
+    let mut sig = sig.clone();
+    for (arg, param) in sig.inputs.iter_mut().skip(1).zip(params) {
+        *arg = syn::FnArg::Typed(param.pat_type.clone());
+    }
+    sig
+}
+
 /// First paragraph of the `///` doc comment as one trimmed line, or `None` when there is none.
 fn doc_description(attrs: &[Attribute]) -> Option<String> {
     let mut lines: Vec<String> = Vec::new();
@@ -117,9 +129,10 @@ fn doc_description(attrs: &[Attribute]) -> Option<String> {
     }
 }
 
-fn build_signature_metadata(params: &[&PatType]) -> syn::Result<(String, u64)> {
+fn build_signature_metadata(params: &[ScriptParam]) -> syn::Result<(String, u64)> {
     let mut signature = BTreeMap::new();
-    for pat_type in params {
+    for param in params {
+        let pat_type = &param.pat_type;
         let Pat::Ident(pat_ident) = pat_type.pat.as_ref() else {
             return Err(syn::Error::new(
                 pat_type.pat.span(),
@@ -129,7 +142,11 @@ fn build_signature_metadata(params: &[&PatType]) -> syn::Result<(String, u64)> {
         let name = pat_ident.ident.to_string();
         let ty_tokens = &pat_type.ty;
         let ty = quote! { #ty_tokens }.to_string();
-        signature.insert(name, ty);
+        let entry = match &param.bind {
+            None => serde_json::Value::String(ty),
+            Some(bind) => serde_json::json!({ "type": ty, "bind": bind }),
+        };
+        signature.insert(name, entry);
     }
     let signature_json = serde_json::to_string(&signature).map_err(|e| {
         syn::Error::new(
@@ -145,9 +162,22 @@ fn build_signature_metadata(params: &[&PatType]) -> syn::Result<(String, u64)> {
 fn generate_params_struct(
     fn_vis: &syn::Visibility,
     params_struct_name: &syn::Ident,
-    params: &[&PatType],
+    params: &[ScriptParam],
     is_unit_struct: bool,
 ) -> TokenStream2 {
+    let fields = params.iter().map(|param| {
+        let PatType { attrs, pat, ty, .. } = &param.pat_type;
+        if param.bind.is_some() {
+            // Filled from the run's values at dispatch unless the job's params set it.
+            quote! {
+                #(#attrs)*
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                #fn_vis #pat: ::std::option::Option<#ty>
+            }
+        } else {
+            quote! { #(#attrs)* #fn_vis #pat: #ty }
+        }
+    });
     if is_unit_struct {
         quote! {
             #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -157,7 +187,7 @@ fn generate_params_struct(
         quote! {
             #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
             #fn_vis struct #params_struct_name {
-                #(#fn_vis #params),*
+                #(#fields),*
             }
         }
     }
@@ -223,7 +253,7 @@ fn generate_deserialization_code(
 
 fn generate_invoke_script(
     internal_fn_name: &syn::Ident,
-    params: &[&PatType],
+    params: &[ScriptParam],
     is_unit_struct: bool,
 ) -> syn::Result<TokenStream2> {
     if is_unit_struct {
@@ -233,18 +263,40 @@ fn generate_invoke_script(
     }
 
     let param_accessors = param_accessors(params)?;
+    // Evaluate every argument before `ctx` moves into the call: bound ones read `ctx.run()`.
+    let locals: Vec<syn::Ident> = (0..params.len())
+        .map(|i| quote::format_ident!("__chronon_arg_{i}"))
+        .collect();
     Ok(quote! {
-        #internal_fn_name(ctx, #(#param_accessors),*).await
+        #(let #locals = #param_accessors;)*
+        #internal_fn_name(ctx, #(#locals),*).await
     })
 }
 
-fn param_accessors(params: &[&PatType]) -> syn::Result<Vec<TokenStream2>> {
+/// Expression for each argument: the params field, or for a `#[bind]` parameter the field when
+/// the job's params set it and the run value otherwise.
+fn param_accessors(params: &[ScriptParam]) -> syn::Result<Vec<TokenStream2>> {
     params
         .iter()
-        .map(|pat_type| {
+        .map(|param| {
+            let pat_type = &param.pat_type;
             if let Pat::Ident(pat_ident) = pat_type.pat.as_ref() {
                 let ident = &pat_ident.ident;
-                Ok(quote! { params.#ident })
+                let Some(bind) = &param.bind else {
+                    return Ok(quote! { params.#ident });
+                };
+                let ty = &pat_type.ty;
+                let param_name = ident.to_string();
+                Ok(quote! {
+                    match params.#ident {
+                        ::std::option::Option::Some(value) => value,
+                        ::std::option::Option::None => ::chronon_core::template::bind::<#ty>(
+                            ctx.run(),
+                            #param_name,
+                            #bind,
+                        )?,
+                    }
+                })
             } else {
                 Err(syn::Error::new(
                     pat_type.pat.span(),
@@ -305,5 +357,68 @@ mod tests {
         assert!(
             !expanded.contains("with_description (\"Removes stale rows older than a week. Second")
         );
+    }
+
+    #[test]
+    fn script_expand_bind_fills_from_run_values() {
+        let attrs = ScriptAttrs {
+            name: "retrying".into(),
+        };
+        let input: ItemFn = parse_quote! {
+            pub async fn retrying(
+                ctx: Box<dyn chronon_core::ScriptContext>,
+                #[bind("run.attempt")] attempt: u32,
+                limit: u32,
+            ) -> chronon_core::Result<()> {
+                let _ = (ctx, attempt, limit);
+                Ok(())
+            }
+        };
+        let expanded = expand_script(&attrs, &input).expect("expand").to_string();
+        assert!(!expanded.contains("# [bind"));
+        assert!(expanded.contains("attempt : :: std :: option :: Option < u32 >"));
+        assert!(expanded.contains("chronon_core :: template :: bind :: < u32 >"));
+        assert!(expanded.contains("\"run.attempt\""));
+        assert!(expanded.contains(r#"\"bind\":\"run.attempt\""#));
+        assert!(expanded.contains("limit : u32"));
+    }
+
+    #[test]
+    fn script_expand_rejects_malformed_bind() {
+        let attrs = ScriptAttrs { name: "bad".into() };
+        for input in [
+            parse_quote! {
+                async fn bad(ctx: Box<dyn chronon_core::ScriptContext>, #[bind] n: u32)
+                    -> chronon_core::Result<()> { Ok(()) }
+            },
+            parse_quote! {
+                async fn bad(ctx: Box<dyn chronon_core::ScriptContext>, #[bind("")] n: u32)
+                    -> chronon_core::Result<()> { Ok(()) }
+            },
+            parse_quote! {
+                async fn bad(
+                    ctx: Box<dyn chronon_core::ScriptContext>,
+                    #[bind("run.id")] #[bind("run.attempt")] n: u32,
+                ) -> chronon_core::Result<()> { Ok(()) }
+            },
+        ] {
+            let input: ItemFn = input;
+            assert!(expand_script(&attrs, &input).is_err());
+        }
+    }
+
+    #[test]
+    fn signature_metadata_is_unchanged_without_binds() {
+        let sig: Signature = parse_quote! {
+            async fn s(ctx: Box<dyn chronon_core::ScriptContext>, n: u32) -> chronon_core::Result<()>
+        };
+        let params = collect_script_params(&sig)
+            .unwrap()
+            .into_iter()
+            .map(take_bind)
+            .collect::<syn::Result<Vec<_>>>()
+            .unwrap();
+        let (json, _) = build_signature_metadata(&params).unwrap();
+        assert_eq!(json, r#"{"n":"u32"}"#);
     }
 }
