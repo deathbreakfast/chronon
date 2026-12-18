@@ -19,6 +19,7 @@
 
 mod bootstrap;
 mod catalog;
+mod claim_contract;
 mod distributed;
 mod fixtures;
 mod keyset_contract;
@@ -38,6 +39,7 @@ pub use catalog::{
     mem_embedded_catalog, run_catalog_entry, run_catalog_entry_by_id, CatalogDeployment,
     CatalogEntry, PathKind,
 };
+pub use claim_contract::run_claim_concurrency_contract;
 pub use distributed::{
     coordinator_failover_postgres_redis_smoke, coordinator_leader_exclusive_smoke,
     distributed_store_available, dual_worker_claim_exclusive_smoke,

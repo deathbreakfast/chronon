@@ -268,33 +268,248 @@ pub(crate) async fn list_runs_after(
     )
 }
 
-fn claim_next_queued_sql(dialect: SqlDialect) -> String {
-    let skip = match dialect {
-        SqlDialect::Postgres => " FOR UPDATE SKIP LOCKED",
-        SqlDialect::Sqlite => "",
-    };
-    bind_sql(
-        dialect,
-        &format!(
-            "UPDATE chronon_run SET
-                status = 'claimed',
-                claimed_by = ?,
-                claim_lease_until = ?
-             WHERE run_id = (
-                SELECT run_id FROM chronon_run
-                WHERE status = 'queued'
-                  AND scheduled_for <= ?
-                  AND (claim_lease_until IS NULL OR claim_lease_until <= ?)
-                  AND (
-                    pool_id = ?
-                    OR (? = 'general' AND (pool_id IS NULL OR pool_id = 'general'))
-                  )
-                ORDER BY scheduled_for ASC
-                LIMIT 1{skip}
-             )
-             RETURNING *"
-        ),
+/// `true` when the run aliased `{run}` may take a slot: it has no job, its job row is gone, or
+/// the job's Claimed + Running count is under its current `concurrency`. Uses the
+/// `chronon_run_job_status` index for the count.
+fn slot_free_predicate(run: &str) -> String {
+    format!(
+        "({run}.job_id IS NULL OR (
+            SELECT COUNT(*) FROM chronon_run active
+            WHERE active.job_id = {run}.job_id AND active.status IN ('claimed', 'running')
+        ) < COALESCE(
+            (SELECT job.concurrency FROM chronon_job job WHERE job.job_id = {run}.job_id),
+            2147483647
+        ))"
     )
+}
+
+/// Claim filters shared by every claim statement, for the run aliased `{run}`. Binds, in order:
+/// `now`, `now`, `pool_id`, `pool_id`.
+fn claimable_predicate(run: &str) -> String {
+    format!(
+        "{run}.status = 'queued'
+          AND {run}.scheduled_for <= ?
+          AND ({run}.claim_lease_until IS NULL OR {run}.claim_lease_until <= ?)
+          AND (
+            {run}.pool_id = ?
+            OR (? = 'general' AND ({run}.pool_id IS NULL OR {run}.pool_id = 'general'))
+          )
+          AND {slot}",
+        slot = slot_free_predicate(run)
+    )
+}
+
+/// SQLite: one conditional `UPDATE`. SQLite has a single writer, so the slot count and the
+/// claim can't interleave with another claim. Binds: `worker_id`, `lease_until`, then
+/// [`claimable_predicate`]'s.
+fn sqlite_claim_next_sql() -> String {
+    format!(
+        "UPDATE chronon_run SET
+            status = 'claimed',
+            claimed_by = ?,
+            claim_lease_until = ?
+         WHERE run_id = (
+            SELECT r.run_id FROM chronon_run r
+            WHERE {claimable}
+            ORDER BY r.scheduled_for ASC
+            LIMIT 1
+         )
+         RETURNING *",
+        claimable = claimable_predicate("r")
+    )
+}
+
+/// SQLite: claim one run by id. Binds: `worker_id`, `lease_until`, `run_id`, then
+/// [`claimable_predicate`]'s.
+fn sqlite_claim_by_id_sql() -> String {
+    format!(
+        "UPDATE chronon_run SET
+            status = 'claimed',
+            claimed_by = ?,
+            claim_lease_until = ?
+         WHERE run_id = ?
+           AND {claimable}
+         RETURNING *",
+        claimable = claimable_predicate("chronon_run")
+    )
+}
+
+/// Which queued run a claim targets.
+#[derive(Clone, Copy)]
+enum ClaimTarget<'a> {
+    /// The earliest due run of the pool whose job has a free slot.
+    Next,
+    /// This run only.
+    ById(&'a str),
+}
+
+/// Postgres retries when the candidate's job filled up between picking and locking. The next
+/// pick sees the claim that filled it and moves on to another job's run.
+const PG_CLAIM_ATTEMPTS: usize = 4;
+
+async fn sqlite_claim(
+    pool: &sqlx::SqlitePool,
+    target: ClaimTarget<'_>,
+    pool_id: &str,
+    worker_id: &str,
+    now: DateTime<Utc>,
+    lease_until: DateTime<Utc>,
+) -> Result<Option<Run>> {
+    let row = match target {
+        ClaimTarget::Next => {
+            sqlx::query(&sqlite_claim_next_sql())
+                .bind(worker_id)
+                .bind(lease_until)
+                .bind(now)
+                .bind(now)
+                .bind(pool_id)
+                .bind(pool_id)
+                .fetch_optional(pool)
+                .await
+        }
+        ClaimTarget::ById(run_id) => {
+            sqlx::query(&sqlite_claim_by_id_sql())
+                .bind(worker_id)
+                .bind(lease_until)
+                .bind(run_id)
+                .bind(now)
+                .bind(now)
+                .bind(pool_id)
+                .bind(pool_id)
+                .fetch_optional(pool)
+                .await
+        }
+    }
+    .map_err(map_err)?;
+    row.map(|r| row_to_run(&r)).transpose()
+}
+
+/// Postgres: claim inside a transaction so two workers can't both take a job's last slot.
+///
+/// Under `READ COMMITTED` a single `UPDATE` counts active runs from its own snapshot, so two
+/// concurrent claims could each see a free slot. Instead: pick and lock a candidate
+/// (`FOR UPDATE SKIP LOCKED`), lock its job row (claims of one job take turns), recount in a
+/// new statement (which sees every committed claim), and only then mark it claimed.
+async fn postgres_claim(
+    pool: &sqlx::PgPool,
+    target: ClaimTarget<'_>,
+    pool_id: &str,
+    worker_id: &str,
+    now: DateTime<Utc>,
+    lease_until: DateTime<Utc>,
+) -> Result<Option<Run>> {
+    use sqlx::Row;
+
+    let claimable = claimable_predicate("r");
+    let pick_next = bind_sql(
+        SqlDialect::Postgres,
+        &format!(
+            "SELECT r.run_id, r.job_id FROM chronon_run r
+             WHERE {claimable}
+             ORDER BY r.scheduled_for ASC
+             LIMIT 1 FOR UPDATE OF r SKIP LOCKED"
+        ),
+    );
+    let pick_by_id = bind_sql(
+        SqlDialect::Postgres,
+        &format!(
+            "SELECT r.run_id, r.job_id FROM chronon_run r
+             WHERE r.run_id = ? AND {claimable}
+             FOR UPDATE OF r SKIP LOCKED"
+        ),
+    );
+    for _ in 0..PG_CLAIM_ATTEMPTS {
+        let mut tx = pool.begin().await.map_err(map_err)?;
+        let picked = match target {
+            ClaimTarget::Next => {
+                sqlx::query(&pick_next)
+                    .bind(now)
+                    .bind(now)
+                    .bind(pool_id)
+                    .bind(pool_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+            }
+            ClaimTarget::ById(run_id) => {
+                sqlx::query(&pick_by_id)
+                    .bind(run_id)
+                    .bind(now)
+                    .bind(now)
+                    .bind(pool_id)
+                    .bind(pool_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+            }
+        }
+        .map_err(map_err)?;
+        let Some(picked) = picked else {
+            return Ok(None);
+        };
+        let run_id: String = picked.try_get("run_id").map_err(map_err)?;
+        let job_id: Option<String> = picked.try_get("job_id").map_err(map_err)?;
+
+        if let Some(job_id) = job_id.as_deref() {
+            let limit: Option<i32> = sqlx::query_scalar(
+                "SELECT concurrency FROM chronon_job WHERE job_id = $1 FOR UPDATE",
+            )
+            .bind(job_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_err)?;
+            if let Some(limit) = limit {
+                let active: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM chronon_run
+                     WHERE job_id = $1 AND status IN ('claimed', 'running')",
+                )
+                .bind(job_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_err)?;
+                if active >= i64::from(limit) {
+                    tx.rollback().await.map_err(map_err)?;
+                    match target {
+                        ClaimTarget::Next => continue,
+                        ClaimTarget::ById(_) => return Ok(None),
+                    }
+                }
+            }
+        }
+
+        let row = sqlx::query(
+            "UPDATE chronon_run SET status = 'claimed', claimed_by = $1, claim_lease_until = $2
+             WHERE run_id = $3
+             RETURNING *",
+        )
+        .bind(worker_id)
+        .bind(lease_until)
+        .bind(&run_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_err)?;
+        let run = row_to_run(&row)?;
+        tx.commit().await.map_err(map_err)?;
+        return Ok(Some(run));
+    }
+    Ok(None)
+}
+
+async fn claim(
+    store: &SqlSchedulerStore,
+    target: ClaimTarget<'_>,
+    pool_id: &str,
+    worker_id: &str,
+    now: DateTime<Utc>,
+    lease_ttl_secs: i64,
+) -> Result<Option<Run>> {
+    let lease_until = now + Duration::seconds(lease_ttl_secs);
+    match &store.pool {
+        crate::SqlPool::Sqlite(pool) => {
+            sqlite_claim(pool, target, pool_id, worker_id, now, lease_until).await
+        }
+        crate::SqlPool::Postgres(pool) => {
+            postgres_claim(pool, target, pool_id, worker_id, now, lease_until).await
+        }
+    }
 }
 
 pub(crate) async fn claim_next_queued(
@@ -304,40 +519,15 @@ pub(crate) async fn claim_next_queued(
     now: DateTime<Utc>,
     lease_ttl_secs: i64,
 ) -> Result<Option<Run>> {
-    let lease_until = now + Duration::seconds(lease_ttl_secs);
-    let sql = claim_next_queued_sql(store.dialect);
-    sql_fetch_optional_map!(
+    claim(
         store,
-        &sql,
-        |q| {
-            q.bind(worker_id)
-                .bind(lease_until)
-                .bind(now)
-                .bind(now)
-                .bind(pool_id)
-                .bind(pool_id)
-        },
-        |r| row_to_run(&r)
+        ClaimTarget::Next,
+        pool_id,
+        worker_id,
+        now,
+        lease_ttl_secs,
     )
-}
-
-fn claim_run_by_id_sql(dialect: SqlDialect) -> String {
-    bind_sql(
-        dialect,
-        "UPDATE chronon_run SET
-            status = 'claimed',
-            claimed_by = ?,
-            claim_lease_until = ?
-         WHERE run_id = ?
-           AND status = 'queued'
-           AND scheduled_for <= ?
-           AND (claim_lease_until IS NULL OR claim_lease_until <= ?)
-           AND (
-             pool_id = ?
-             OR (? = 'general' AND (pool_id IS NULL OR pool_id = 'general'))
-           )
-         RETURNING *",
-    )
+    .await
 }
 
 pub(crate) async fn claim_run_by_id(
@@ -348,40 +538,19 @@ pub(crate) async fn claim_run_by_id(
     now: DateTime<Utc>,
     lease_ttl_secs: i64,
 ) -> Result<Option<Run>> {
-    let lease_until = now + Duration::seconds(lease_ttl_secs);
-    let sql = claim_run_by_id_sql(store.dialect);
-    sql_fetch_optional_map!(
+    claim(
         store,
-        &sql,
-        |q| {
-            q.bind(worker_id)
-                .bind(lease_until)
-                .bind(run_id)
-                .bind(now)
-                .bind(now)
-                .bind(pool_id)
-                .bind(pool_id)
-        },
-        |r| row_to_run(&r)
+        ClaimTarget::ById(run_id),
+        pool_id,
+        worker_id,
+        now,
+        lease_ttl_secs,
     )
+    .await
 }
 
-fn claim_runs_by_ids_postgres_sql() -> &'static str {
-    "UPDATE chronon_run SET
-            status = 'claimed',
-            claimed_by = $1,
-            claim_lease_until = $2
-         WHERE run_id = ANY($3)
-           AND status = 'queued'
-           AND scheduled_for <= $4
-           AND (claim_lease_until IS NULL OR claim_lease_until <= $4)
-           AND (
-             pool_id = $5
-             OR ($6 = 'general' AND (pool_id IS NULL OR pool_id = 'general'))
-           )
-         RETURNING *"
-}
-
+/// Claims each id in turn. One multi-row `UPDATE` could hand out more of a job's slots than it
+/// has, so every id goes through the per-run slot check.
 pub(crate) async fn claim_runs_by_ids(
     store: &SqlSchedulerStore,
     run_ids: &[&str],
@@ -390,49 +559,15 @@ pub(crate) async fn claim_runs_by_ids(
     now: DateTime<Utc>,
     lease_ttl_secs: i64,
 ) -> Result<Vec<Run>> {
-    if run_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    if store.dialect != SqlDialect::Postgres || run_ids.len() == 1 {
-        let mut claimed = Vec::new();
-        for run_id in run_ids {
-            if let Some(run) =
-                claim_run_by_id(store, run_id, pool_id, worker_id, now, lease_ttl_secs).await?
-            {
-                claimed.push(run);
-            }
-        }
-        return Ok(claimed);
-    }
-    let lease_until = now + Duration::seconds(lease_ttl_secs);
-    let ids: Vec<String> = run_ids.iter().map(|s| (*s).to_string()).collect();
-    let sql = claim_runs_by_ids_postgres_sql();
-    match &store.pool {
-        crate::SqlPool::Postgres(pool) => {
-            let rows = sqlx::query(sql)
-                .bind(worker_id)
-                .bind(lease_until)
-                .bind(ids)
-                .bind(now)
-                .bind(pool_id)
-                .bind(pool_id)
-                .fetch_all(pool)
-                .await
-                .map_err(map_err)?;
-            rows.iter().map(row_to_run).collect()
-        }
-        crate::SqlPool::Sqlite(_) => {
-            let mut claimed = Vec::new();
-            for run_id in run_ids {
-                if let Some(run) =
-                    claim_run_by_id(store, run_id, pool_id, worker_id, now, lease_ttl_secs).await?
-                {
-                    claimed.push(run);
-                }
-            }
-            Ok(claimed)
+    let mut claimed = Vec::new();
+    for run_id in run_ids {
+        if let Some(run) =
+            claim_run_by_id(store, run_id, pool_id, worker_id, now, lease_ttl_secs).await?
+        {
+            claimed.push(run);
         }
     }
+    Ok(claimed)
 }
 
 pub(crate) async fn renew_run_lease(

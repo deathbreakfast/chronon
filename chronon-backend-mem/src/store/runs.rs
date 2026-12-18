@@ -1,5 +1,7 @@
 //! Run persistence and worker claim helpers.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Duration, Utc};
 
 use chronon_core::error::ChrononError;
@@ -99,6 +101,32 @@ fn sort_newest_first(runs: &mut [Run]) {
     });
 }
 
+/// Claimed + Running runs per job, for the claim-time slot check.
+fn active_by_job(runs: &HashMap<String, Run>) -> HashMap<&str, i64> {
+    let mut active: HashMap<&str, i64> = HashMap::new();
+    for run in runs.values() {
+        if matches!(run.status, RunStatus::Claimed | RunStatus::Running) {
+            if let Some(job_id) = run.job_id.as_deref() {
+                *active.entry(job_id).or_default() += 1;
+            }
+        }
+    }
+    active
+}
+
+/// Whether `run` may take a slot: ad hoc runs and runs whose job is gone have no limit;
+/// otherwise the job's current [`Job::concurrency`](chronon_core::models::Job::concurrency)
+/// must be above its active count.
+fn has_free_slot(store: &InMemorySchedulerStore, run: &Run, active: &HashMap<&str, i64>) -> bool {
+    let Some(job_id) = run.job_id.as_deref() else {
+        return true;
+    };
+    let Some(limit) = store.jobs.read().get(job_id).map(|j| j.concurrency) else {
+        return true;
+    };
+    active.get(job_id).copied().unwrap_or(0) < i64::from(limit)
+}
+
 pub(super) fn claim_next_queued(
     store: &InMemorySchedulerStore,
     pool_id: &str,
@@ -106,7 +134,10 @@ pub(super) fn claim_next_queued(
     now: DateTime<Utc>,
     lease_ttl_secs: i64,
 ) -> Result<Option<Run>> {
+    // The write lock is held for the whole check-and-claim, so two workers can't both take
+    // a job's last slot.
     let mut runs = store.runs.write();
+    let active = active_by_job(&runs);
     let mut candidate: Option<(String, Run)> = None;
     for (id, run) in runs.iter() {
         if run.status != RunStatus::Queued {
@@ -127,10 +158,12 @@ pub(super) fn claim_next_queued(
         if candidate
             .as_ref()
             .is_none_or(|(_, c)| run.scheduled_for < c.scheduled_for)
+            && has_free_slot(store, run, &active)
         {
             candidate = Some((id.clone(), run.clone()));
         }
     }
+    drop(active);
     let Some((run_id, mut run)) = candidate else {
         return Ok(None);
     };
@@ -166,6 +199,9 @@ pub(super) fn claim_run_by_id(
         || (pool_id == "general"
             && (run.pool_id.is_none() || run.pool_id.as_deref() == Some("general")));
     if !pool_ok {
+        return Ok(None);
+    }
+    if !has_free_slot(store, run, &active_by_job(&runs)) {
         return Ok(None);
     }
     let mut run = run.clone();

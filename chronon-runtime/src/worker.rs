@@ -261,6 +261,7 @@ async fn worker_slot(
         }
         .instrument(run_span)
         .await;
+        crate::claim::report_waiting(&store, &telemetry, &job).await;
     }
 }
 

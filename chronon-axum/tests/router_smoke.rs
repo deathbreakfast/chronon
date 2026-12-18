@@ -11,7 +11,7 @@ use chronon_axum::{
     StaticTokenAdminAuth,
 };
 use chronon_backend_mem::InMemorySchedulerStore;
-use chronon_core::models::{Job, Run, RunStatus, ScheduleKind};
+use chronon_core::models::{Job, OnBusy, Run, RunStatus, ScheduleKind};
 use chronon_core::{Result, ScriptContext};
 use chronon_executor::{ScriptDescriptor, ScriptRegistry};
 use chronon_runtime::CoordinatorService;
@@ -949,4 +949,76 @@ async fn upsert_job_rejects_malformed_pool_sad() {
             .is_none(),
         "rejected upsert stores nothing"
     );
+}
+
+#[tokio::test]
+async fn upsert_job_on_busy_round_trips_happy_path() {
+    let app = test_app(test_state());
+    let base = serde_json::json!({
+        "job_name": "busy-rule",
+        "script_name": "test_script",
+        "schedule_kind": "manual",
+    });
+
+    let resp = upsert(&app, base.clone()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let parsed: ApiResponse<JobResponse> = json_body(resp).await;
+    assert_eq!(
+        parsed.data.unwrap().on_busy,
+        OnBusy::Skip,
+        "defaults to skip"
+    );
+
+    for (wire, expected) in [("queue_one", OnBusy::QueueOne), ("queue", OnBusy::Queue)] {
+        let mut body = base.clone();
+        body["on_busy"] = serde_json::json!(wire);
+        let resp = upsert(&app, body).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let raw: serde_json::Value = json_body(resp).await;
+        assert_eq!(raw["data"]["on_busy"], wire);
+        let parsed: JobResponse = serde_json::from_value(raw["data"].clone()).unwrap();
+        assert_eq!(parsed.on_busy, expected);
+    }
+}
+
+#[tokio::test]
+async fn upsert_job_rejects_unknown_on_busy_sad() {
+    let app = test_app(test_state());
+    let body = serde_json::json!({
+        "job_name": "busy-bad",
+        "script_name": "test_script",
+        "schedule_kind": "manual",
+        "on_busy": "drop",
+    });
+    let resp = upsert(&app, body).await;
+    assert!(resp.status().is_client_error(), "{}", resp.status());
+}
+
+#[tokio::test]
+async fn run_now_on_full_skip_job_is_conflict_sad() {
+    let state = test_state();
+    let job = seed_job(&state, "busy-run-now").await;
+    seed_run(&state, &job).await;
+    let store = state.chronon.coordinator.store();
+    store
+        .claim_next_queued("general", "w1", chrono::Utc::now(), 60)
+        .await
+        .unwrap()
+        .expect("claim the only slot");
+
+    let body = serde_json::json!({ "job_id": job.job_id });
+    let resp = test_app(state)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/jobs/run_now")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let parsed: ApiResponse<String> = json_body(resp).await;
+    assert!(parsed.error.unwrap().contains("busy"));
 }

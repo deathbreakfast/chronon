@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use chronon_core::models::{Job, ScheduleKind};
+use chronon_core::models::{Job, OnBusy, ScheduleKind};
 use chronon_core::{ChrononError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -49,6 +49,8 @@ struct UpsertJobRequest {
     enabled: bool,
     #[serde(default = "default_concurrency")]
     concurrency: i32,
+    #[serde(default)]
+    on_busy: OnBusy,
     pub timeout_ms: Option<i64>,
     #[serde(default)]
     actor_json: Option<Value>,
@@ -222,6 +224,7 @@ impl RemoteCoordinatorClient {
             params: job.params_json,
             enabled: job.enabled,
             concurrency: job.concurrency,
+            on_busy: job.on_busy,
             timeout_ms: job.timeout_ms,
             actor_json: Some(job.actor_json),
             retry_policy: Some(job.retry_policy_json),

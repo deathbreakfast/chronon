@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use chronon_core::{Job, Run, ScheduleKind};
+use chronon_core::{Job, OnBusy, Run, ScheduleKind};
 
 /// Body for `POST /jobs/upsert`.
 ///
@@ -30,6 +30,10 @@ pub struct UpsertJobRequest {
     /// Max concurrent runs for this job; defaults to `1`.
     #[serde(default = "default_concurrency")]
     pub concurrency: i32,
+    /// What a tick or Run now does when every slot is busy (`skip`, `queue_one`, `queue`);
+    /// defaults to `skip`.
+    #[serde(default)]
+    pub on_busy: OnBusy,
     /// Per-run timeout in milliseconds; `None` uses executor defaults.
     pub timeout_ms: Option<i64>,
     /// Actor/session JSON passed to [`ScriptContext`](chronon_core::ScriptContext); omitted fields are ignored.
@@ -126,6 +130,9 @@ pub struct JobResponse {
     /// Worker pool runs are claimed from; `None` means the scheduler default (`general`).
     #[serde(default)]
     pub pool: Option<String>,
+    /// What a tick or Run now does when every slot is busy.
+    #[serde(default)]
+    pub on_busy: OnBusy,
 }
 
 impl From<Job> for JobResponse {
@@ -143,6 +150,7 @@ impl From<Job> for JobResponse {
             created_at: job.created_at.to_rfc3339(),
             updated_at: job.updated_at.to_rfc3339(),
             pool: job.pool,
+            on_busy: job.on_busy,
         }
     }
 }

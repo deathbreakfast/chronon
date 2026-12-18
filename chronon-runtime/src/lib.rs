@@ -16,6 +16,7 @@
 //! See also: [`builder`] (alias for [`ChrononBuilder::new`]).
 
 mod builder;
+mod claim;
 mod coordinator;
 mod coordinator_service;
 mod embedded;
