@@ -268,6 +268,43 @@ pub(crate) async fn list_runs_after(
     )
 }
 
+pub(crate) async fn list_runs_for_set(
+    store: &SqlSchedulerStore,
+    set_id: &str,
+    after: Option<&RunKey>,
+    limit: usize,
+) -> Result<Vec<Run>> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let keyset = if after.is_some() {
+        " AND (scheduled_for < ? OR (scheduled_for = ? AND run_id < ?))"
+    } else {
+        ""
+    };
+    let sql = bind_sql(
+        store.dialect,
+        &format!(
+            "SELECT * FROM chronon_run WHERE child_set_id = ?{keyset}
+             ORDER BY scheduled_for DESC, run_id DESC LIMIT ?"
+        ),
+    );
+    sql_fetch_all_map!(
+        store,
+        &sql,
+        |q| {
+            let q = q.bind(set_id);
+            let q = match after {
+                Some(key) => q
+                    .bind(key.scheduled_for)
+                    .bind(key.scheduled_for)
+                    .bind(key.run_id.as_str()),
+                None => q,
+            };
+            q.bind(limit)
+        },
+        |r| row_to_run(r)
+    )
+}
+
 /// `true` when the run aliased `{run}` may take a slot: it has no job, its job row is gone, or
 /// the job's Claimed + Running count is under its current `concurrency`. Uses the
 /// `chronon_run_job_status` index for the count.

@@ -15,6 +15,7 @@ description = "Chronon runtime assembly and ChrononBuilder"
 workspace = true
 
 [dependencies]
+async-trait = { workspace = true }
 chrono = { workspace = true }
 chronon-core = { workspace = true }
 chronon-executor = { workspace = true }

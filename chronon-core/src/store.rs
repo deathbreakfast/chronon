@@ -313,6 +313,28 @@ pub trait SchedulerStore: Send + Sync {
         unsupported("get_shard_set")
     }
 
+    /// The shard set started by `parent_run_id`, if any.
+    async fn get_shard_set_for_run(&self, parent_run_id: &str) -> Result<Option<ShardSet>> {
+        let _ = parent_run_id;
+        unsupported("get_shard_set_for_run")
+    }
+
+    /// Keyset listing of the runs whose [`Run::child_set_id`] is `set_id` (a child or shard set).
+    ///
+    /// # Contract
+    ///
+    /// Same order and paging rules as [`Self::list_runs_after`]: `scheduled_for` descending, then
+    /// `run_id` descending, and only runs that sort strictly after `after`.
+    async fn list_runs_for_set(
+        &self,
+        set_id: &str,
+        after: Option<&RunKey>,
+        limit: usize,
+    ) -> Result<Vec<Run>> {
+        let _ = (set_id, after, limit);
+        unsupported("list_runs_for_set")
+    }
+
     /// Replace a shard set's `next_start`, `end`, `rows_per_shard` and `paused`, but only if
     /// its stored `next_start` still equals `expected_next_start`.
     ///
@@ -323,6 +345,26 @@ pub trait SchedulerStore: Send + Sync {
     async fn update_shard_set(&self, set: &ShardSet, expected_next_start: &Value) -> Result<bool> {
         let _ = (set, expected_next_start);
         unsupported("update_shard_set")
+    }
+
+    /// Claim the range starting at `expected_next_start` by moving the set's `next_start` to
+    /// `next_start`.
+    ///
+    /// # Contract
+    ///
+    /// Writes only `next_start`, and only when the stored `next_start` still equals
+    /// `expected_next_start` **and** the set isn't paused. Returns `true` when the range was
+    /// claimed, `false` when another writer moved `next_start`, the set is paused, or the set is
+    /// missing. `paused` is changed only through [`Self::update_shard_set`], so a pause that
+    /// lands while a worker decides on a range is never undone by the claim.
+    async fn advance_shard_set(
+        &self,
+        set_id: &str,
+        expected_next_start: &Value,
+        next_start: &Value,
+    ) -> Result<bool> {
+        let _ = (set_id, expected_next_start, next_start);
+        unsupported("advance_shard_set")
     }
 
     /// Record `value` as the checkpoint of shard `shard_index`

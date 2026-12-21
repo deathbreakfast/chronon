@@ -49,7 +49,8 @@ pub fn chronon_status(err: &ChrononError) -> StatusCode {
         | ChrononError::ParamError(_)
         | ChrononError::Identity(_)
         | ChrononError::Template { .. }
-        | ChrononError::OutputTooLarge { .. } => StatusCode::BAD_REQUEST,
+        | ChrononError::OutputTooLarge { .. }
+        | ChrononError::Cursor { .. } => StatusCode::BAD_REQUEST,
         ChrononError::ScriptMismatch { .. }
         | ChrononError::JobNameTaken { .. }
         | ChrononError::Busy { .. } => StatusCode::CONFLICT,

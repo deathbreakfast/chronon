@@ -16,8 +16,9 @@ mod worker;
 
 pub use child_set::{ChildOutcome, ChildSet};
 pub use job::{
-    Job, MisfirePolicy, OnBusy, RetryPolicy, ScheduleKind, MAX_JOB_CONCURRENCY, MAX_LIST_LIMIT,
-    MAX_RETRY_ATTEMPTS, MAX_RETRY_DELAY_MS, MAX_TIMEOUT_MS,
+    Cursor, CursorOrder, Job, MisfirePolicy, OnBusy, OnShardFailure, RetryPolicy, ScheduleKind,
+    Sharding, MAX_JOB_CONCURRENCY, MAX_LIST_LIMIT, MAX_RETRY_ATTEMPTS, MAX_RETRY_DELAY_MS,
+    MAX_TIMEOUT_MS,
 };
 pub use lease::Lease;
 pub use partition_assignment::PartitionAssignment;

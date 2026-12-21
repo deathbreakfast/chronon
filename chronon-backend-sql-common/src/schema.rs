@@ -139,6 +139,7 @@ CREATE TABLE IF NOT EXISTS chronon_shard_set (
     parent_run_id TEXT NOT NULL,
     job_id TEXT NOT NULL,
     cursor_field TEXT NOT NULL,
+    first_value TEXT,
     next_start TEXT NOT NULL,
     end_value TEXT,
     rows_per_shard BIGINT NOT NULL,
@@ -151,7 +152,7 @@ CREATE TABLE IF NOT EXISTS chronon_shard_set (
 ///
 /// Tables created by an older build get them through `ALTER TABLE ... ADD COLUMN`; every one
 /// is nullable or has a default, so existing rows keep loading.
-const ADDED_COLUMNS: [(&str, &str, &str); 6] = [
+const ADDED_COLUMNS: [(&str, &str, &str); 7] = [
     ("chronon_job", "parent_job_id", "TEXT"),
     ("chronon_job", "on_busy", "TEXT NOT NULL DEFAULT 'skip'"),
     ("chronon_job", "sharding_json", "TEXT"),
@@ -162,6 +163,7 @@ const ADDED_COLUMNS: [(&str, &str, &str); 6] = [
         "TEXT NOT NULL DEFAULT '{}'",
     ),
     ("chronon_run", "outputs_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("chronon_shard_set", "first_value", "TEXT"),
 ];
 
 /// Create tables and indexes if missing.

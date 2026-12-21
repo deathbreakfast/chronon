@@ -34,6 +34,8 @@ where
         parent_run_id: row.try_get("parent_run_id").map_err(map_err)?,
         job_id: row.try_get("job_id").map_err(map_err)?,
         cursor_field: row.try_get("cursor_field").map_err(map_err)?,
+        first: decode_json_opt(row.try_get("first_value").map_err(map_err)?)?
+            .unwrap_or(serde_json::Value::Null),
         next_start: decode_json(&next_start)?,
         end: decode_json_opt(row.try_get("end_value").map_err(map_err)?)?,
         rows_per_shard: decode_u32("rows_per_shard", rows_per_shard)?,

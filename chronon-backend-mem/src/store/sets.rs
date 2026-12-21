@@ -141,6 +141,18 @@ pub(super) fn get_shard_set(
     Ok(store.shard_sets.read().get(set_id).cloned())
 }
 
+pub(super) fn get_shard_set_for_run(
+    store: &InMemorySchedulerStore,
+    parent_run_id: &str,
+) -> Result<Option<ShardSet>> {
+    Ok(store
+        .shard_sets
+        .read()
+        .values()
+        .find(|s| s.parent_run_id == parent_run_id)
+        .cloned())
+}
+
 pub(super) fn update_shard_set(
     store: &InMemorySchedulerStore,
     set: &ShardSet,
@@ -157,6 +169,23 @@ pub(super) fn update_shard_set(
     stored.end.clone_from(&set.end);
     stored.rows_per_shard = set.rows_per_shard;
     stored.paused = set.paused;
+    Ok(true)
+}
+
+pub(super) fn advance_shard_set(
+    store: &InMemorySchedulerStore,
+    set_id: &str,
+    expected_next_start: &Value,
+    next_start: &Value,
+) -> Result<bool> {
+    let mut sets = store.shard_sets.write();
+    let Some(stored) = sets.get_mut(set_id) else {
+        return Ok(false);
+    };
+    if stored.paused || stored.next_start != *expected_next_start {
+        return Ok(false);
+    }
+    stored.next_start.clone_from(next_start);
     Ok(true)
 }
 

@@ -59,8 +59,8 @@ pub trait ScriptContext: Send {
         RunValues::detached()
     }
 
-    /// Run control for the run being executed (publishing outputs), when a coordinator is behind
-    /// this context.
+    /// Run control for the run being executed (publishing outputs, shard checkpoints), when a
+    /// coordinator is behind this context.
     ///
     /// Scripts call this through `chronon_runtime::RunControlExt`, not directly. The default
     /// returns `None`, which `RunControlExt` reports as
@@ -80,6 +80,18 @@ pub type RunControlFuture = Pin<Box<dyn Future<Output = Result<()>> + Send + 'st
 pub trait RunControl: Send + Sync {
     /// Publish `value` under `key` in the run's outputs (`Run::outputs_json`).
     fn set_output(&self, key: String, value: Value) -> RunControlFuture;
+
+    /// Save `value` as the current shard's checkpoint. A retry of the shard starts with
+    /// `shard.resume_from` set to the last saved value.
+    ///
+    /// The default fails with [`ChrononError::ParamError`]: only shard runs have checkpoints.
+    fn checkpoint(&self, _value: Value) -> RunControlFuture {
+        Box::pin(async {
+            Err(ChrononError::ParamError(
+                "checkpoint is only available to shard runs".to_string(),
+            ))
+        })
+    }
 }
 
 /// Builds a [`ScriptContext`] from JSON captured at enqueue time on the run.

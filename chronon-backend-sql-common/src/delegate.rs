@@ -224,6 +224,33 @@ macro_rules! delegate_scheduler_store {
                 self.$field.get_shard_set(set_id).await
             }
 
+            async fn get_shard_set_for_run(
+                &self,
+                parent_run_id: &str,
+            ) -> ::chronon_core::Result<Option<::chronon_core::models::ShardSet>> {
+                self.$field.get_shard_set_for_run(parent_run_id).await
+            }
+
+            async fn list_runs_for_set(
+                &self,
+                set_id: &str,
+                after: Option<&::chronon_core::models::RunKey>,
+                limit: usize,
+            ) -> ::chronon_core::Result<Vec<::chronon_core::models::Run>> {
+                self.$field.list_runs_for_set(set_id, after, limit).await
+            }
+
+            async fn advance_shard_set(
+                &self,
+                set_id: &str,
+                expected_next_start: &$crate::__JsonValue,
+                next_start: &$crate::__JsonValue,
+            ) -> ::chronon_core::Result<bool> {
+                self.$field
+                    .advance_shard_set(set_id, expected_next_start, next_start)
+                    .await
+            }
+
             async fn update_shard_set(
                 &self,
                 set: &::chronon_core::models::ShardSet,
