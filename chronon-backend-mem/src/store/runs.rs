@@ -1,6 +1,6 @@
 //! Run persistence and worker claim helpers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
 
@@ -124,11 +124,28 @@ fn sort_newest_first(runs: &mut [Run]) {
     });
 }
 
-/// Claimed + Running runs per job, for the claim-time slot check.
-fn active_by_job(runs: &HashMap<String, Run>) -> HashMap<&str, i64> {
+/// Run ids that are the parent of a shard set. A sharded job's own run stays Running while
+/// its shards go, so it doesn't take one of the job's slots.
+pub(super) fn shard_set_parents(store: &InMemorySchedulerStore) -> HashSet<String> {
+    store
+        .shard_sets
+        .read()
+        .values()
+        .map(|set| set.parent_run_id.clone())
+        .collect()
+}
+
+/// Claimed + Running runs per job, for the claim-time slot check, leaving out shard-set
+/// parents.
+fn active_by_job<'a>(
+    runs: &'a HashMap<String, Run>,
+    parents: &HashSet<String>,
+) -> HashMap<&'a str, i64> {
     let mut active: HashMap<&str, i64> = HashMap::new();
     for run in runs.values() {
-        if matches!(run.status, RunStatus::Claimed | RunStatus::Running) {
+        if matches!(run.status, RunStatus::Claimed | RunStatus::Running)
+            && !parents.contains(&run.run_id)
+        {
             if let Some(job_id) = run.job_id.as_deref() {
                 *active.entry(job_id).or_default() += 1;
             }
@@ -159,8 +176,9 @@ pub(super) fn claim_next_queued(
 ) -> Result<Option<Run>> {
     // The write lock is held for the whole check-and-claim, so two workers can't both take
     // a job's last slot.
+    let parents = shard_set_parents(store);
     let mut runs = store.runs.write();
-    let active = active_by_job(&runs);
+    let active = active_by_job(&runs, &parents);
     let mut candidate: Option<(String, Run)> = None;
     for (id, run) in runs.iter() {
         if run.status != RunStatus::Queued {
@@ -205,6 +223,7 @@ pub(super) fn claim_run_by_id(
     now: DateTime<Utc>,
     lease_ttl_secs: i64,
 ) -> Result<Option<Run>> {
+    let parents = shard_set_parents(store);
     let mut runs = store.runs.write();
     let Some(run) = runs.get(run_id) else {
         return Ok(None);
@@ -224,7 +243,7 @@ pub(super) fn claim_run_by_id(
     if !pool_ok {
         return Ok(None);
     }
-    if !has_free_slot(store, run, &active_by_job(&runs)) {
+    if !has_free_slot(store, run, &active_by_job(&runs, &parents)) {
         return Ok(None);
     }
     let mut run = run.clone();

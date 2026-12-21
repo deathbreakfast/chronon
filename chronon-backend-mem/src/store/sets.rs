@@ -26,12 +26,14 @@ pub(super) fn count_active_runs_for_job(
     store: &InMemorySchedulerStore,
     job_id: &str,
 ) -> Result<i64> {
+    let parents = super::runs::shard_set_parents(store);
     let count = store
         .runs
         .read()
         .values()
         .filter(|r| r.job_id.as_deref() == Some(job_id))
         .filter(|r| matches!(r.status, RunStatus::Claimed | RunStatus::Running))
+        .filter(|r| !parents.contains(&r.run_id))
         .count();
     i64::try_from(count).map_err(|e| ChrononError::Internal(e.to_string()))
 }

@@ -47,8 +47,11 @@ pub(crate) async fn count_active_runs_for_job(
 ) -> Result<i64> {
     let sql = bind_sql(
         store.dialect,
-        "SELECT COUNT(*) AS active FROM chronon_run
-         WHERE job_id = ? AND status IN ('claimed', 'running')",
+        "SELECT COUNT(*) AS active FROM chronon_run run
+         WHERE run.job_id = ? AND run.status IN ('claimed', 'running')
+           AND NOT EXISTS (
+             SELECT 1 FROM chronon_shard_set shard_set WHERE shard_set.parent_run_id = run.run_id
+           )",
     );
     sql_fetch_one_map!(store, &sql, |q| q.bind(job_id), |r| {
         use sqlx::Row;

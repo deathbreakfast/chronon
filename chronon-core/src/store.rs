@@ -249,7 +249,8 @@ pub trait SchedulerStore: Send + Sync {
     }
 
     /// Number of runs of `job_id` that hold a slot: [`RunStatus::Claimed`] or
-    /// [`RunStatus::Running`]. Queued runs are not counted.
+    /// [`RunStatus::Running`]. Queued runs and the parent run of a shard set (which stays
+    /// Running while its shards go) are not counted.
     ///
     /// The default body returns [`ChrononError::Internal`]; every bundled adapter overrides it.
     async fn count_active_runs_for_job(&self, job_id: &str) -> Result<i64> {
