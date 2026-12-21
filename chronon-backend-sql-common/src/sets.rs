@@ -47,8 +47,11 @@ pub(crate) async fn count_active_runs_for_job(
 ) -> Result<i64> {
     let sql = bind_sql(
         store.dialect,
-        "SELECT COUNT(*) AS active FROM chronon_run
-         WHERE job_id = ? AND status IN ('claimed', 'running')",
+        "SELECT COUNT(*) AS active FROM chronon_run run
+         WHERE run.job_id = ? AND run.status IN ('claimed', 'running')
+           AND NOT EXISTS (
+             SELECT 1 FROM chronon_shard_set shard_set WHERE shard_set.parent_run_id = run.run_id
+           )",
     );
     sql_fetch_one_map!(store, &sql, |q| q.bind(job_id), |r| {
         use sqlx::Row;
@@ -164,21 +167,23 @@ pub(crate) async fn settle_child_set(
 }
 
 pub(crate) async fn create_shard_set(store: &SqlSchedulerStore, set: &ShardSet) -> Result<()> {
+    let first = encode_json(&set.first)?;
     let next_start = encode_json(&set.next_start)?;
     let end = encode_json_opt(set.end.as_ref())?;
     let checkpoints = encode_json(&set.checkpoints_json)?;
     let sql = bind_sql(
         store.dialect,
         "INSERT INTO chronon_shard_set (
-            set_id, parent_run_id, job_id, cursor_field, next_start, end_value,
+            set_id, parent_run_id, job_id, cursor_field, first_value, next_start, end_value,
             rows_per_shard, paused, checkpoints_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     );
     sql_execute!(store, &sql, |q| {
         q.bind(&set.set_id)
             .bind(&set.parent_run_id)
             .bind(&set.job_id)
             .bind(&set.cursor_field)
+            .bind(&first)
             .bind(&next_start)
             .bind(&end)
             .bind(i64::from(set.rows_per_shard))
@@ -197,6 +202,19 @@ pub(crate) async fn get_shard_set(
         "SELECT * FROM chronon_shard_set WHERE set_id = ?",
     );
     sql_fetch_optional_map!(store, &sql, |q| q.bind(set_id), |r| row_to_shard_set(&r))
+}
+
+pub(crate) async fn get_shard_set_for_run(
+    store: &SqlSchedulerStore,
+    parent_run_id: &str,
+) -> Result<Option<ShardSet>> {
+    let sql = bind_sql(
+        store.dialect,
+        "SELECT * FROM chronon_shard_set WHERE parent_run_id = ? ORDER BY created_at LIMIT 1",
+    );
+    sql_fetch_optional_map!(store, &sql, |q| q.bind(parent_run_id), |r| {
+        row_to_shard_set(&r)
+    })
 }
 
 pub(crate) async fn update_shard_set(
@@ -221,6 +239,23 @@ pub(crate) async fn update_shard_set(
             .bind(&set.set_id)
             .bind(&expected)
     })?;
+    Ok(rows > 0)
+}
+
+pub(crate) async fn advance_shard_set(
+    store: &SqlSchedulerStore,
+    set_id: &str,
+    expected_next_start: &Value,
+    next_start: &Value,
+) -> Result<bool> {
+    let next = encode_json(next_start)?;
+    let expected = encode_json(expected_next_start)?;
+    let sql = bind_sql(
+        store.dialect,
+        "UPDATE chronon_shard_set SET next_start = ?
+         WHERE set_id = ? AND next_start = ? AND paused = 0",
+    );
+    let rows = sql_execute_rows!(store, &sql, |q| q.bind(&next).bind(set_id).bind(&expected))?;
     Ok(rows > 0)
 }
 

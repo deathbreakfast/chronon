@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use chronon_core::context::{ContextFactory, NoOpContextFactory};
+use chronon_core::cursor::{CursorSource, CursorSources};
 use chronon_core::error::{ChrononError, Result};
 use chronon_core::store::SchedulerStore;
 use chronon_executor::{
@@ -105,6 +106,7 @@ pub struct ChrononBuilder {
     auto_registry: bool,
     tick_interval_ms: u64,
     instance_id: Option<String>,
+    cursor_sources: CursorSources,
 }
 
 impl ChrononBuilder {
@@ -119,6 +121,7 @@ impl ChrononBuilder {
             auto_registry: false,
             tick_interval_ms: chronon_scheduler::tick_interval_ms_from_env(),
             instance_id: None,
+            cursor_sources: CursorSources::new(),
         }
     }
 
@@ -149,6 +152,21 @@ impl ChrononBuilder {
     /// Script registry for the executor; use [`Self::auto_registry`] to populate from inventory.
     pub fn script_registry(mut self, registry: Arc<ScriptRegistry>) -> Self {
         self.registry = Some(registry);
+        self
+    }
+
+    /// Register the [`CursorSource`] for a sharded job's cursor field, such as `"Photo.id"`.
+    ///
+    /// Workers ask it for the field's bounds when a sharded run starts, and
+    /// [`CoordinatorService::upsert_job`](crate::CoordinatorService::upsert_job) refuses a sharded
+    /// job whose field has no source or isn't indexed. Register the same sources on every
+    /// process that saves sharded jobs or runs them.
+    pub fn cursor_source(
+        mut self,
+        field: impl Into<String>,
+        source: Arc<dyn CursorSource>,
+    ) -> Self {
+        self.cursor_sources.insert(field, source);
         self
     }
 
@@ -248,6 +266,7 @@ impl ChrononBuilder {
             self.deployment,
             Arc::new(Notify::new()),
             event_rx,
+            Arc::new(self.cursor_sources),
         ))
     }
 }

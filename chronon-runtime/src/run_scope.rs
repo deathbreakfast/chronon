@@ -10,6 +10,7 @@ use chronon_core::{
 use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::sync::Mutex;
+use tracing::debug;
 
 /// Most keys a run can publish with [`RunControlExt::set_output`].
 pub const MAX_OUTPUT_KEYS: usize = 64;
@@ -75,7 +76,8 @@ impl RunScope {
 }
 
 /// Writes a run's outputs through [`SchedulerStore::set_run_outputs`], enforcing
-/// [`MAX_OUTPUT_KEYS`] and [`MAX_OUTPUT_BYTES`].
+/// [`MAX_OUTPUT_KEYS`] and [`MAX_OUTPUT_BYTES`], and a shard run's checkpoints through
+/// [`SchedulerStore::set_shard_checkpoint`].
 #[derive(Clone)]
 pub(crate) struct OutputSink(Arc<OutputSinkInner>);
 
@@ -83,15 +85,22 @@ struct OutputSinkInner {
     store: Arc<dyn SchedulerStore>,
     run_id: String,
     outputs: Mutex<Map<String, Value>>,
+    /// Set id and index when the run is a shard of a sharded job.
+    shard: Option<(String, u32)>,
 }
 
 impl OutputSink {
     pub(crate) fn new(store: Arc<dyn SchedulerStore>, run: &Run) -> Self {
         let outputs = run.outputs_json.as_object().cloned().unwrap_or_default();
+        let shard = run
+            .child_set_id
+            .clone()
+            .zip(run.child_index.and_then(|i| u32::try_from(i).ok()));
         Self(Arc::new(OutputSinkInner {
             store,
             run_id: run.run_id.clone(),
             outputs: Mutex::new(outputs),
+            shard,
         }))
     }
 }
@@ -123,6 +132,28 @@ impl RunControl for OutputSink {
             Ok(())
         })
     }
+
+    fn checkpoint(&self, value: Value) -> RunControlFuture {
+        let inner = Arc::clone(&self.0);
+        Box::pin(async move {
+            let Some((set_id, index)) = &inner.shard else {
+                return Err(ChrononError::ParamError(
+                    "checkpoint is only available to shard runs".to_string(),
+                ));
+            };
+            inner
+                .store
+                .set_shard_checkpoint(set_id, *index, &value)
+                .await?;
+            debug!(
+                target: "chronon.shard.checkpoint",
+                run_id = %inner.run_id,
+                shard_index = index,
+                "shard checkpoint saved"
+            );
+            Ok(())
+        })
+    }
 }
 
 /// What a script can do to its own run, called on its context.
@@ -134,6 +165,28 @@ impl RunControl for OutputSink {
 /// async fn parent(ctx: Box<dyn ScriptContext>) -> Result<()> {
 ///     // Children read this as `{parent.output.batch}`.
 ///     ctx.set_output("batch", "b-7").await?;
+///     Ok(())
+/// }
+/// ```
+///
+/// A shard of a sharded job saves its progress with [`checkpoint`](Self::checkpoint):
+///
+/// ```
+/// use chronon_core::{Result, ScriptContext};
+/// use chronon_runtime::RunControlExt;
+///
+/// async fn backfill(ctx: Box<dyn ScriptContext>) -> Result<()> {
+///     let Some(shard) = ctx.run().shard.clone() else {
+///         return Ok(());
+///     };
+///     let mut cursor = shard.resume_from.as_i64().unwrap_or_default();
+///     let end = shard.end.as_i64().unwrap_or_default();
+///     while cursor < end {
+///         let batch_end = (cursor + 500).min(end);
+///         // ... process [cursor, batch_end) ...
+///         cursor = batch_end;
+///         ctx.checkpoint(cursor).await?;
+///     }
 ///     Ok(())
 /// }
 /// ```
@@ -151,6 +204,16 @@ pub trait RunControlExt {
     /// - [`ChrononError::ParamError`] when `value` doesn't serialize
     /// - the store's error when the write fails
     fn set_output(&self, key: impl Into<String>, value: impl Serialize) -> RunControlFuture;
+
+    /// Save `value` as the current shard's checkpoint. When the shard is retried or its set is
+    /// resumed, the next run starts with `shard.resume_from` set to the last saved value.
+    ///
+    /// # Errors
+    ///
+    /// - [`ChrononError::ParamError`] when the run isn't a shard, or `value` doesn't serialize
+    /// - [`ChrononError::RunControlUnavailable`] when no coordinator is behind the context
+    /// - the store's error when the write fails
+    fn checkpoint(&self, value: impl Serialize) -> RunControlFuture;
 }
 
 impl RunControlExt for dyn ScriptContext + '_ {
@@ -161,6 +224,16 @@ impl RunControlExt for dyn ScriptContext + '_ {
         let key = key.into();
         match serde_json::to_value(value) {
             Ok(value) => control.set_output(key, value),
+            Err(e) => Box::pin(async move { Err(e.into()) }),
+        }
+    }
+
+    fn checkpoint(&self, value: impl Serialize) -> RunControlFuture {
+        let Some(control) = self.run_control() else {
+            return Box::pin(async { Err(ChrononError::RunControlUnavailable) });
+        };
+        match serde_json::to_value(value) {
+            Ok(value) => control.checkpoint(value),
             Err(e) => Box::pin(async move { Err(e.into()) }),
         }
     }
@@ -310,6 +383,46 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ChrononError::OutputTooLarge { .. }));
+    }
+
+    #[tokio::test]
+    async fn checkpoint_outside_a_shard_is_param_error() {
+        let (_store, _run, ctx) = scope_with_store().await;
+        assert!(matches!(
+            ctx.checkpoint(5).await,
+            Err(ChrononError::ParamError(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn checkpoint_saves_the_shard_position() {
+        let store: Arc<dyn SchedulerStore> =
+            Arc::new(chronon_backend_mem::InMemorySchedulerStore::new());
+        let job = Job::new("j", "s");
+        store.upsert_job(&job).await.unwrap();
+        let parent = Run::for_job(&job.job_id, "s", Utc::now());
+        store.create_run(&parent).await.unwrap();
+        let set = chronon_core::models::ShardSet::new(
+            &parent.run_id,
+            &job.job_id,
+            "Photo.id",
+            json!(1),
+            10,
+        );
+        store.create_shard_set(&set).await.unwrap();
+        let mut run = Run::for_job(&job.job_id, "s", Utc::now());
+        run.child_set_id = Some(set.set_id.clone());
+        run.child_index = Some(2);
+        store.create_run(&run).await.unwrap();
+        let host = JsonScriptContextFactory.build(&json!({})).unwrap();
+        let values = RunValues::from_run(&run, &job);
+        let ctx: Box<dyn ScriptContext> =
+            Box::new(RunScope::with_store(host, values, Arc::clone(&store), &run));
+
+        ctx.checkpoint(2_500).await.unwrap();
+
+        let stored = store.get_shard_set(&set.set_id).await.unwrap().unwrap();
+        assert_eq!(stored.checkpoints_json["2"], json!(2_500));
     }
 
     #[tokio::test]

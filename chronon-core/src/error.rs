@@ -70,6 +70,19 @@ pub enum ChrononError {
         limit: i32,
     },
 
+    /// A sharded job's cursor field can't be walked: no
+    /// [`CursorSource`](crate::CursorSource) is registered for it, it isn't indexed, or its
+    /// bounds aren't values Chronon can cut into ranges.
+    #[error("cursor '{field}' of job '{job_id}': {reason}")]
+    Cursor {
+        /// Job whose sharding names the field.
+        job_id: String,
+        /// Cursor field, such as `Photo.id`.
+        field: String,
+        /// Why the field can't be used.
+        reason: String,
+    },
+
     /// Underlying storage backend failed or returned an unexpected condition.
     #[error("storage error: {message}")]
     StorageError {

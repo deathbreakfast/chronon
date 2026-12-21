@@ -268,14 +268,56 @@ pub(crate) async fn list_runs_after(
     )
 }
 
+pub(crate) async fn list_runs_for_set(
+    store: &SqlSchedulerStore,
+    set_id: &str,
+    after: Option<&RunKey>,
+    limit: usize,
+) -> Result<Vec<Run>> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let keyset = if after.is_some() {
+        " AND (scheduled_for < ? OR (scheduled_for = ? AND run_id < ?))"
+    } else {
+        ""
+    };
+    let sql = bind_sql(
+        store.dialect,
+        &format!(
+            "SELECT * FROM chronon_run WHERE child_set_id = ?{keyset}
+             ORDER BY scheduled_for DESC, run_id DESC LIMIT ?"
+        ),
+    );
+    sql_fetch_all_map!(
+        store,
+        &sql,
+        |q| {
+            let q = q.bind(set_id);
+            let q = match after {
+                Some(key) => q
+                    .bind(key.scheduled_for)
+                    .bind(key.scheduled_for)
+                    .bind(key.run_id.as_str()),
+                None => q,
+            };
+            q.bind(limit)
+        },
+        |r| row_to_run(r)
+    )
+}
+
 /// `true` when the run aliased `{run}` may take a slot: it has no job, its job row is gone, or
 /// the job's Claimed + Running count is under its current `concurrency`. Uses the
-/// `chronon_run_job_status` index for the count.
+/// `chronon_run_job_status` index for the count. A shard set's parent run stays Running while
+/// its shards go, so it isn't counted.
 fn slot_free_predicate(run: &str) -> String {
     format!(
         "({run}.job_id IS NULL OR (
             SELECT COUNT(*) FROM chronon_run active
             WHERE active.job_id = {run}.job_id AND active.status IN ('claimed', 'running')
+              AND NOT EXISTS (
+                SELECT 1 FROM chronon_shard_set shard_set
+                WHERE shard_set.parent_run_id = active.run_id
+              )
         ) < COALESCE(
             (SELECT job.concurrency FROM chronon_job job WHERE job.job_id = {run}.job_id),
             2147483647
@@ -458,8 +500,12 @@ async fn postgres_claim(
             .map_err(map_err)?;
             if let Some(limit) = limit {
                 let active: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM chronon_run
-                     WHERE job_id = $1 AND status IN ('claimed', 'running')",
+                    "SELECT COUNT(*) FROM chronon_run active
+                     WHERE active.job_id = $1 AND active.status IN ('claimed', 'running')
+                       AND NOT EXISTS (
+                         SELECT 1 FROM chronon_shard_set shard_set
+                         WHERE shard_set.parent_run_id = active.run_id
+                       )",
                 )
                 .bind(job_id)
                 .fetch_one(&mut *tx)

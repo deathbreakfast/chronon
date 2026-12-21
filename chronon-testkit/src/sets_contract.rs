@@ -15,9 +15,12 @@ pub async fn run_child_shard_contract(store: &dyn SchedulerStore) -> Result<()> 
     child_set_rolls_back_when_a_run_fails(store).await?;
     record_child_result_counts_and_settles(store).await?;
     shard_set_compare_and_set(store).await?;
+    shard_set_advance_respects_pause(store).await?;
     shard_checkpoints_merge(store).await?;
+    shard_set_for_run_and_set_runs(store).await?;
     run_outputs_survive_update_run(store).await?;
     count_active_runs_counts_claimed_and_running(store).await?;
+    shard_set_parent_takes_no_slot(store).await?;
     Ok(())
 }
 
@@ -179,6 +182,56 @@ async fn record_child_result_counts_and_settles(store: &dyn SchedulerStore) -> R
     Ok(())
 }
 
+async fn shard_set_for_run_and_set_runs(store: &dyn SchedulerStore) -> Result<()> {
+    let parent = "contract-shard-lookup-parent";
+    let set = ShardSet::new(parent, "contract-shard-lookup-job", "id", json!(5), 10);
+    store.create_shard_set(&set).await?;
+    let found = store
+        .get_shard_set_for_run(parent)
+        .await?
+        .expect("set by parent run");
+    assert_eq!(found.set_id, set.set_id);
+    assert_eq!(found.first, json!(5));
+    assert!(store.get_shard_set_for_run("no-such-run").await?.is_none());
+
+    let base = Utc::now() - Duration::minutes(5);
+    let mut ids = Vec::new();
+    for i in 0..5 {
+        let mut run = child_run("contract-shard-lookup-job", &set.set_id, parent, i);
+        run.scheduled_for = base + Duration::seconds(i64::from(i));
+        store.create_run(&run).await?;
+        ids.push(run.run_id);
+    }
+    // A run outside the set never shows up.
+    store
+        .create_run(&child_run(
+            "contract-shard-lookup-job",
+            "other-set",
+            parent,
+            0,
+        ))
+        .await?;
+
+    let first_page = store.list_runs_for_set(&set.set_id, None, 3).await?;
+    let second_page = store
+        .list_runs_for_set(&set.set_id, first_page.last().map(Into::into).as_ref(), 3)
+        .await?;
+    assert_eq!(first_page.len(), 3);
+    assert_eq!(second_page.len(), 2);
+    let listed: Vec<String> = first_page
+        .iter()
+        .chain(second_page.iter())
+        .map(|r| r.run_id.clone())
+        .collect();
+    ids.reverse();
+    assert_eq!(listed, ids, "newest first, each run once");
+    assert!(store
+        .list_runs_for_set("missing-set", None, 10)
+        .await?
+        .is_empty());
+    Ok(())
+}
+
 async fn shard_set_compare_and_set(store: &dyn SchedulerStore) -> Result<()> {
     let mut set = ShardSet::new(
         "contract-shard-parent",
@@ -195,6 +248,7 @@ async fn shard_set_compare_and_set(store: &dyn SchedulerStore) -> Result<()> {
     );
 
     let stored = store.get_shard_set(&set.set_id).await?.expect("shard set");
+    assert_eq!(stored.first, json!(0));
     assert_eq!(stored.next_start, json!(0));
     assert_eq!(stored.end, Some(json!(1_000)));
     assert_eq!(stored.rows_per_shard, 100);
@@ -217,6 +271,50 @@ async fn shard_set_compare_and_set(store: &dyn SchedulerStore) -> Result<()> {
     assert!(
         !store
             .update_shard_set(&ShardSet::new("p", "j", "id", json!(1), 1), &json!(1))
+            .await?
+    );
+    Ok(())
+}
+
+async fn shard_set_advance_respects_pause(store: &dyn SchedulerStore) -> Result<()> {
+    let mut set = ShardSet::new(
+        "contract-advance-parent",
+        "contract-advance-job",
+        "id",
+        json!(0),
+        10,
+    );
+    set.end = Some(json!(99));
+    store.create_shard_set(&set).await?;
+
+    assert!(
+        store
+            .advance_shard_set(&set.set_id, &json!(0), &json!(10))
+            .await?
+    );
+    // A stale claim loses.
+    assert!(
+        !store
+            .advance_shard_set(&set.set_id, &json!(0), &json!(10))
+            .await?
+    );
+
+    // Pause, then a claim that read the set before the pause must not go through or unpause it.
+    let mut paused = store.get_shard_set(&set.set_id).await?.expect("shard set");
+    paused.paused = true;
+    assert!(store.update_shard_set(&paused, &json!(10)).await?);
+    assert!(
+        !store
+            .advance_shard_set(&set.set_id, &json!(10), &json!(20))
+            .await?
+    );
+    let after = store.get_shard_set(&set.set_id).await?.expect("shard set");
+    assert!(after.paused);
+    assert_eq!(after.next_start, json!(10));
+    assert_eq!(after.end, Some(json!(99)));
+    assert!(
+        !store
+            .advance_shard_set("missing-set", &json!(0), &json!(1))
             .await?
     );
     Ok(())
@@ -293,5 +391,57 @@ async fn count_active_runs_counts_claimed_and_running(store: &dyn SchedulerStore
 
     assert_eq!(store.count_active_runs_for_job(job_id).await?, 3);
     assert_eq!(store.count_active_runs_for_job("no-such-job").await?, 0);
+    Ok(())
+}
+
+/// A sharded job's own run stays Running while its shards go; it must not hold one of the
+/// job's slots, or a job with Runs at once 1 could never run a shard.
+async fn shard_set_parent_takes_no_slot(store: &dyn SchedulerStore) -> Result<()> {
+    let mut job = Job::new("contract-sharded-job", "shard-script");
+    job.concurrency = 1;
+    store.upsert_job(&job).await?;
+    let mut parent = Run::for_job(
+        &job.job_id,
+        "shard-script",
+        Utc::now() - Duration::seconds(2),
+    );
+    parent.status = RunStatus::Running;
+    store.create_run(&parent).await?;
+    let set = ShardSet::new(&parent.run_id, &job.job_id, "id", json!(0), 10);
+    store.create_shard_set(&set).await?;
+    assert_eq!(store.count_active_runs_for_job(&job.job_id).await?, 0);
+
+    let mut shard = Run::for_job(
+        &job.job_id,
+        "shard-script",
+        Utc::now() - Duration::seconds(1),
+    );
+    shard.parent_run_id = Some(parent.run_id.clone());
+    shard.child_set_id = Some(set.set_id.clone());
+    shard.child_index = Some(0);
+    shard.pool_id = Some("contract-shard-pool".into());
+    store.create_run(&shard).await?;
+    let claimed = store
+        .claim_next_queued("contract-shard-pool", "w1", Utc::now(), 60)
+        .await?
+        .expect("the shard takes the job's only slot");
+    assert_eq!(claimed.run_id, shard.run_id);
+    assert_eq!(store.count_active_runs_for_job(&job.job_id).await?, 1);
+
+    // The slot is now the shard's: a second shard waits.
+    let mut second = Run::for_job(
+        &job.job_id,
+        "shard-script",
+        Utc::now() - Duration::seconds(1),
+    );
+    second.parent_run_id = Some(parent.run_id.clone());
+    second.child_set_id = Some(set.set_id.clone());
+    second.child_index = Some(1);
+    second.pool_id = Some("contract-shard-pool".into());
+    store.create_run(&second).await?;
+    assert!(store
+        .claim_next_queued("contract-shard-pool", "w1", Utc::now(), 60)
+        .await?
+        .is_none());
     Ok(())
 }

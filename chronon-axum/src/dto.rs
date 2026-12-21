@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use chrono::{DateTime, Utc};
 use chronon_core::{Job, OnBusy, Run, ScheduleKind};
+use chronon_runtime::ShardSetSummary;
 
 /// Body for `POST /jobs/upsert`.
 ///
@@ -252,6 +254,98 @@ pub struct ListRunsQuery {
     pub status: Option<String>,
     /// Pagination offset; defaults to 0 in handlers.
     pub offset: Option<usize>,
+    /// Page size; defaults to 100, capped at [`chronon_core::MAX_LIST_LIMIT`] (1000).
+    pub limit: Option<usize>,
+}
+
+/// Progress of a shard set, from `GET /runs/{id}/shard-set`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ShardSetResponse {
+    /// Shard set id; pass it to `GET /shard-sets/{id}/runs`.
+    pub set_id: String,
+    /// The sharded run that hands out the ranges.
+    pub parent_run_id: String,
+    /// Sharded job.
+    pub job_id: String,
+    /// Field the set walks, such as `Photo.id`.
+    pub cursor_field: String,
+    /// Start of the next range to hand out.
+    pub next_start: Value,
+    /// Last value of the walk (included).
+    pub end: Option<Value>,
+    /// Cursor values per shard.
+    pub rows_per_shard: u32,
+    /// Whether hand-out is paused.
+    pub paused: bool,
+    /// Number of shards when the end is known.
+    pub total: Option<u32>,
+    /// Shards that succeeded.
+    pub done: u32,
+    /// Shards claimed or running.
+    pub running: u32,
+    /// Shards queued, or waiting on a retry.
+    pub queued: u32,
+    /// Shards that failed with no retry left, or were canceled.
+    pub failed: u32,
+    /// The checkpoint furthest along the cursor.
+    pub furthest_checkpoint: Option<Value>,
+    /// Every saved checkpoint, keyed by shard index.
+    pub checkpoints: Value,
+}
+
+impl From<ShardSetSummary> for ShardSetResponse {
+    fn from(summary: ShardSetSummary) -> Self {
+        let set = summary.set;
+        Self {
+            set_id: set.set_id,
+            parent_run_id: set.parent_run_id,
+            job_id: set.job_id,
+            cursor_field: set.cursor_field,
+            next_start: set.next_start,
+            end: set.end,
+            rows_per_shard: set.rows_per_shard,
+            paused: set.paused,
+            total: summary.total,
+            done: summary.done,
+            running: summary.running,
+            queued: summary.queued,
+            failed: summary.failed,
+            furthest_checkpoint: summary.furthest_checkpoint,
+            checkpoints: set.checkpoints_json,
+        }
+    }
+}
+
+/// One run of a shard set, from `GET /shard-sets/{id}/runs`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ShardRunResponse {
+    /// The run.
+    #[serde(flatten)]
+    pub run: RunResponse,
+    /// 0-based shard index.
+    pub shard_index: Option<i32>,
+}
+
+impl From<Run> for ShardRunResponse {
+    fn from(run: Run) -> Self {
+        let shard_index = run.child_index;
+        Self {
+            run: run.into(),
+            shard_index,
+        }
+    }
+}
+
+/// Query params for `GET /shard-sets/{id}/runs`.
+///
+/// Pages are newest first. To get the next page, pass the last row's `scheduled_for` and
+/// `run_id` as `after_scheduled_for` and `after_run_id`; give both or neither.
+#[derive(Debug, Default, Deserialize)]
+pub struct ListShardRunsQuery {
+    /// `scheduled_for` of the last run of the previous page (RFC3339).
+    pub after_scheduled_for: Option<DateTime<Utc>>,
+    /// `run_id` of the last run of the previous page.
+    pub after_run_id: Option<String>,
     /// Page size; defaults to 100, capped at [`chronon_core::MAX_LIST_LIMIT`] (1000).
     pub limit: Option<usize>,
 }

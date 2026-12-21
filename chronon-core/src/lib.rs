@@ -19,6 +19,7 @@
 //! - [`store`] — [`SchedulerStore`] trait and persistence contract
 //! - [`models`] — jobs, runs, revisions, workers, schedule enums
 //! - [`context`] — [`ScriptContext`] and [`ContextFactory`] for script dispatch
+//! - [`cursor`] — [`CursorSource`], the host's view of a sharded job's cursor field
 //! - [`run_values`] — [`RunValues`], the per-run values a script reads through [`ScriptContext::run`]
 //! - [`router`] — named store registration via [`StoreRouter`]
 //! - [`error`] — [`ChrononError`] and [`Result`]
@@ -32,6 +33,7 @@
 
 pub mod actor_policy;
 pub mod context;
+pub mod cursor;
 pub mod error;
 pub mod handle;
 pub mod models;
@@ -55,13 +57,14 @@ pub use context::{
     ContextFactory, IdentityError, JsonScriptContextFactory, NoOpContextFactory, NoOpScriptContext,
     RunControl, RunControlFuture, ScriptContext,
 };
+pub use cursor::{CursorSource, CursorSources};
 pub use error::{ChrononError, Result, TemplateErrorReason};
 pub use handle::ScriptHandle;
 pub use models::{
-    ChildOutcome, ChildSet, Job, JobRevision, Lease, MisfirePolicy, OnBusy, PartitionAssignment,
-    RetryPolicy, Run, RunKey, RunStatus, ScheduleKind, SchedulerLeader, Script, ShardSet, Worker,
-    WorkerStatus, MAX_JOB_CONCURRENCY, MAX_LIST_LIMIT, MAX_RETRY_ATTEMPTS, MAX_RETRY_DELAY_MS,
-    MAX_TIMEOUT_MS,
+    ChildOutcome, ChildSet, Cursor, CursorOrder, Job, JobRevision, Lease, MisfirePolicy, OnBusy,
+    OnShardFailure, PartitionAssignment, RetryPolicy, Run, RunKey, RunStatus, ScheduleKind,
+    SchedulerLeader, Script, ShardSet, Sharding, Worker, WorkerStatus, MAX_JOB_CONCURRENCY,
+    MAX_LIST_LIMIT, MAX_RETRY_ATTEMPTS, MAX_RETRY_DELAY_MS, MAX_TIMEOUT_MS,
 };
 pub use redact::{redact_credentials_in_text, redact_endpoint};
 pub use router::{default_store_from_global, StoreRouter, DEFAULT_STORE_NAME};

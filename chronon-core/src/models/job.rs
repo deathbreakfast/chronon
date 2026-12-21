@@ -70,6 +70,78 @@ pub enum OnBusy {
     Queue,
 }
 
+/// Direction a sharded job walks its cursor field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorOrder {
+    /// From the lowest value up.
+    #[default]
+    Ascending,
+    /// From the highest value down.
+    Descending,
+}
+
+/// The field a sharded job walks, such as `Photo.id`, and the direction it walks it.
+///
+/// The field must be indexed and its values must never change; Chronon checks
+/// [`CursorSource::is_indexed`](crate::CursorSource::is_indexed) when the job is saved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cursor {
+    /// Name a host registered a [`CursorSource`](crate::CursorSource) under.
+    pub field: String,
+    /// Walk direction.
+    #[serde(default)]
+    pub order: CursorOrder,
+}
+
+/// What a sharded job does once a shard has spent all its retries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OnShardFailure {
+    /// Record the failure and keep handing out ranges. The parent ends Failed.
+    Continue,
+    /// Stop handing out ranges; running shards finish. Resume the set to retry the failed
+    /// shards from their checkpoints.
+    #[default]
+    PauseAfterRetries,
+    /// Fail the parent and cancel the shards still queued.
+    Stop,
+}
+
+/// Sharding settings for a job, stored in [`Job::sharding_json`].
+///
+/// A run of a sharded job doesn't run the script itself. It becomes the parent of a
+/// [`ShardSet`](crate::ShardSet) and Chronon hands out ranges of `rows_per_shard` cursor values
+/// as shard runs, keeping at most [`Job::concurrency`] of them queued or running.
+///
+/// # Examples
+///
+/// ```
+/// use chronon_core::{Cursor, CursorOrder, Job, OnShardFailure, Sharding};
+///
+/// let mut job = Job::new("backfill-photo-hashes", "hash_photos");
+/// job.set_sharding(&Sharding {
+///     cursor: Cursor { field: "Photo.id".into(), order: CursorOrder::Ascending },
+///     rows_per_shard: 5_000,
+///     checkpoint_every: 500,
+///     on_shard_failure: OnShardFailure::PauseAfterRetries,
+/// });
+/// assert_eq!(job.sharding().unwrap().unwrap().rows_per_shard, 5_000);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sharding {
+    /// Field to walk.
+    pub cursor: Cursor,
+    /// Cursor values per shard. Must be at least 1.
+    pub rows_per_shard: u32,
+    /// How often a shard is expected to call `checkpoint`, in rows. Advisory.
+    #[serde(default)]
+    pub checkpoint_every: u32,
+    /// What happens once a shard has spent its retries.
+    #[serde(default)]
+    pub on_shard_failure: OnShardFailure,
+}
+
 /// Maximum concurrent runs accepted for a single job (API / model clamp).
 pub const MAX_JOB_CONCURRENCY: i32 = 1_000;
 
@@ -374,6 +446,31 @@ impl Job {
     /// Persist a typed misfire policy into [`Self::misfire_policy_json`].
     pub fn set_misfire_policy(&mut self, policy: &MisfirePolicy) {
         self.misfire_policy_json = serde_json::to_value(policy).unwrap_or_default();
+    }
+
+    /// Decode [`Sharding`] from [`Self::sharding_json`]. `Ok(None)` for a job that isn't sharded.
+    ///
+    /// # Errors
+    ///
+    /// [`ChrononError::ParamError`](crate::ChrononError::ParamError) when the stored JSON doesn't
+    /// decode.
+    pub fn sharding(&self) -> crate::Result<Option<Sharding>> {
+        match &self.sharding_json {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => serde_json::from_value(value.clone())
+                .map(Some)
+                .map_err(|e| {
+                    crate::ChrononError::ParamError(format!(
+                        "job {} has invalid sharding_json: {e}",
+                        self.job_id
+                    ))
+                }),
+        }
+    }
+
+    /// Store `sharding` in [`Self::sharding_json`].
+    pub fn set_sharding(&mut self, sharding: &Sharding) {
+        self.sharding_json = serde_json::to_value(sharding).ok();
     }
 
     /// Clamp concurrency, timeout, and retry policy to production-safe ceilings.

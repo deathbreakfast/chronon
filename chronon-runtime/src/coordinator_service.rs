@@ -5,9 +5,13 @@ use std::sync::Arc;
 use chrono::Utc;
 use chronon_core::models::{Job, JobRevision, Run, RunKey, RunStatus, ScheduleKind};
 use chronon_core::store::SchedulerStore;
-use chronon_core::{fill_new_run, ChrononError, JobShape, Result, RunTrigger, Template};
+use chronon_core::{
+    fill_new_run, ChrononError, CursorSources, JobShape, Result, RunTrigger, Template,
+};
 use chronon_scheduler::{job_execution_pool_id, partition_hash_i64_for_job_id, CronExpr};
 use serde_json::Value;
+
+use crate::sharding::{self, ShardSetSummary};
 
 /// Job and run CRUD backed by [`SchedulerStore`] — no background loops.
 ///
@@ -21,6 +25,8 @@ use serde_json::Value;
 /// | [`Self::upsert_job`] | Insert/update; computes partition hash and cron `next_run_at` |
 /// | [`Self::run_now`] | Enqueue an immediate run (required for [`ScheduleKind::Manual`](chronon_core::ScheduleKind::Manual)) |
 /// | [`Self::list_jobs`] / [`Self::list_runs`] | Admin / HTTP list |
+/// | [`Self::get_shard_set`] / [`Self::list_shard_runs`] | A sharded run's progress and shards |
+/// | [`Self::pause_set`] / [`Self::resume_set`] | Stop and restart a shard set's hand-out |
 ///
 /// For remote processes that cannot share the store, use [`crate::RemoteCoordinatorClient`]
 /// against a host that mounts `chronon_router` (remote HTTP client topology).
@@ -50,12 +56,26 @@ use serde_json::Value;
 /// ```
 pub struct CoordinatorService {
     store: Arc<dyn SchedulerStore>,
+    cursor_sources: Arc<CursorSources>,
 }
 
 impl CoordinatorService {
     /// Wraps an existing store; does not start background tasks.
+    ///
+    /// Has no cursor sources, so it refuses sharded jobs until [`Self::with_cursor_sources`]
+    /// gives it some. [`crate::Chronon::coordinator_service`] already carries the sources
+    /// registered on the builder.
     pub fn new(store: Arc<dyn SchedulerStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            cursor_sources: Arc::new(CursorSources::new()),
+        }
+    }
+
+    /// Check sharded jobs against `sources` when they're saved.
+    pub fn with_cursor_sources(mut self, sources: Arc<CursorSources>) -> Self {
+        self.cursor_sources = sources;
+        self
     }
 
     /// Underlying store for advanced host queries.
@@ -91,7 +111,13 @@ impl CoordinatorService {
     ///
     /// End-to-end with a real script: `cargo run -p uf-chronon --example script_macro --features mem`
     /// (stringly job) or `script_handle_job` (typed `ScriptHandle` defaults).
+    ///
+    /// # Errors
+    ///
+    /// [`ChrononError::Cursor`] for a sharded job whose cursor field has no registered
+    /// [`CursorSource`](chronon_core::CursorSource), or isn't indexed.
     pub async fn upsert_job(&self, mut job: Job) -> Result<()> {
+        self.cursor_sources.validate(&job)?;
         if job.partition_hash.is_none() {
             job.partition_hash = Some(partition_hash_i64_for_job_id(&job.job_id));
         }
@@ -317,6 +343,45 @@ impl CoordinatorService {
         let run_id = run.run_id.clone();
         self.store.create_run(&run).await?;
         Ok(run_id)
+    }
+}
+
+impl CoordinatorService {
+    /// Progress of the shard set a run belongs to: pass the sharded parent run's id or one of
+    /// its shard runs' ids. `None` when the run has no shard set.
+    pub async fn get_shard_set(&self, run_id: &str) -> Result<Option<ShardSetSummary>> {
+        sharding::summary_for_run(&self.store, run_id).await
+    }
+
+    /// One page of a shard set's runs, newest first, retries included. Pass the
+    /// [`RunKey`] of the last run of a page to get the next one.
+    pub async fn list_shard_runs(
+        &self,
+        set_id: &str,
+        after: Option<&RunKey>,
+        limit: usize,
+    ) -> Result<Vec<Run>> {
+        self.store.list_runs_for_set(set_id, after, limit).await
+    }
+
+    /// Pause a shard set: shards already running finish, and no new range is handed out.
+    ///
+    /// # Errors
+    ///
+    /// [`ChrononError::ParamError`] when no set has `set_id`.
+    pub async fn pause_set(&self, set_id: &str) -> Result<()> {
+        sharding::pause_set(&self.store, set_id).await
+    }
+
+    /// Resume a paused shard set. Every shard that failed is queued again and starts from its
+    /// last checkpoint; then ranges are handed out as slots free up.
+    ///
+    /// # Errors
+    ///
+    /// [`ChrononError::ParamError`] when no set has `set_id`, or its parent run has already
+    /// ended (for example after `OnShardFailure::Stop`).
+    pub async fn resume_set(&self, set_id: &str) -> Result<()> {
+        sharding::resume_set(&self.store, set_id).await
     }
 }
 

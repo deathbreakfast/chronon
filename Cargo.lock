@@ -411,14 +411,20 @@ name = "chronon-e2e"
 version = "0.1.4"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chrono",
+ "chronon-backend-mem",
  "chronon-backend-postgres",
  "chronon-backend-redis",
+ "chronon-backend-sqlite",
  "chronon-bench",
  "chronon-core",
+ "chronon-executor",
+ "chronon-runtime",
  "chronon-scheduler",
  "chronon-testkit",
  "serde_json",
+ "tempfile",
  "tokio",
  "uuid",
 ]
@@ -458,6 +464,7 @@ dependencies = [
 name = "chronon-runtime"
 version = "0.1.4"
 dependencies = [
+ "async-trait",
  "chrono",
  "chronon-backend-mem",
  "chronon-core",

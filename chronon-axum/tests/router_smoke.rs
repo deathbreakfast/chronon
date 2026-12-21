@@ -8,10 +8,10 @@ use axum::http::{Request, StatusCode};
 use axum::Router;
 use chronon_axum::{
     chronon_router, ApiResponse, ChrononState, JobResponse, RunResponse, ScriptResponse,
-    StaticTokenAdminAuth,
+    ShardRunResponse, ShardSetResponse, StaticTokenAdminAuth,
 };
 use chronon_backend_mem::InMemorySchedulerStore;
-use chronon_core::models::{Job, OnBusy, Run, RunStatus, ScheduleKind};
+use chronon_core::models::{Job, OnBusy, Run, RunStatus, ScheduleKind, ShardSet};
 use chronon_core::{Result, ScriptContext};
 use chronon_executor::{ScriptDescriptor, ScriptRegistry};
 use chronon_runtime::CoordinatorService;
@@ -1052,4 +1052,155 @@ async fn run_now_on_full_skip_job_is_conflict_sad() {
     assert_eq!(resp.status(), StatusCode::CONFLICT);
     let parsed: ApiResponse<String> = json_body(resp).await;
     assert!(parsed.error.unwrap().contains("busy"));
+}
+
+/// A sharded parent run with a three-shard set over 0..=29: shard 0 succeeded, shard 1 is
+/// running, shard 2 not handed out yet.
+async fn seed_shard_set(state: &AppState) -> (Run, ShardSet, Vec<Run>) {
+    let job = seed_job(state, "sharded").await;
+    let mut job = job;
+    job.sharding_json = Some(serde_json::json!({
+        "cursor": {"field": "Photo.id", "order": "ascending"},
+        "rows_per_shard": 10,
+        "checkpoint_every": 5,
+        "on_shard_failure": "continue"
+    }));
+    let store = state.chronon.coordinator.store();
+    store.upsert_job(&job).await.unwrap();
+    let parent = seed_run(state, &job).await;
+
+    let mut set = ShardSet::new(
+        &parent.run_id,
+        &job.job_id,
+        "Photo.id",
+        serde_json::json!(0),
+        10,
+    );
+    set.end = Some(serde_json::json!(29));
+    set.next_start = serde_json::json!(20);
+    store.create_shard_set(&set).await.unwrap();
+    store
+        .set_shard_checkpoint(&set.set_id, 1, &serde_json::json!(15))
+        .await
+        .unwrap();
+
+    let mut shards = Vec::new();
+    for (index, status) in [(0, RunStatus::Success), (1, RunStatus::Running)] {
+        let mut run = Run::for_job(
+            &job.job_id,
+            "test_script",
+            chrono::Utc::now() + chrono::Duration::seconds(index.into()),
+        );
+        run.child_set_id = Some(set.set_id.clone());
+        run.child_index = Some(index);
+        run.parent_run_id = Some(parent.run_id.clone());
+        run.status = status;
+        store.create_run(&run).await.unwrap();
+        shards.push(run);
+    }
+    (parent, set, shards)
+}
+
+#[tokio::test]
+async fn get_shard_set_reports_progress() {
+    let state = test_state();
+    let (parent, set, shards) = seed_shard_set(&state).await;
+
+    for run_id in [&parent.run_id, &shards[1].run_id] {
+        let resp = test_app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/runs/{run_id}/shard-set"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: ApiResponse<ShardSetResponse> = json_body(resp).await;
+        let summary = body.data.expect("summary");
+        assert_eq!(summary.set_id, set.set_id);
+        assert_eq!(summary.total, Some(3));
+        assert_eq!(summary.done, 1);
+        assert_eq!(summary.running, 1);
+        assert_eq!(summary.queued, 0);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(summary.furthest_checkpoint, Some(serde_json::json!(15)));
+    }
+}
+
+#[tokio::test]
+async fn get_shard_set_404_for_plain_run() {
+    let state = test_state();
+    let job = seed_job(&state, "plain").await;
+    let run = seed_run(&state, &job).await;
+    let resp = test_app(state)
+        .oneshot(
+            Request::builder()
+                .uri(format!("/runs/{}/shard-set", run.run_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn list_shard_runs_pages_newest_first() {
+    let state = test_state();
+    let (_parent, set, shards) = seed_shard_set(&state).await;
+
+    let resp = test_app(state.clone())
+        .oneshot(
+            Request::builder()
+                .uri(format!("/shard-sets/{}/runs?limit=1", set.set_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: ApiResponse<Vec<ShardRunResponse>> = json_body(resp).await;
+    let page = body.data.expect("page");
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].run.run_id, shards[1].run_id);
+    assert_eq!(page[0].shard_index, Some(1));
+
+    let after = chrono::DateTime::parse_from_rfc3339(&page[0].run.scheduled_for)
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let uri = format!(
+        "/shard-sets/{}/runs?limit=5&after_scheduled_for={}&after_run_id={}",
+        set.set_id,
+        urlencode(&after.to_rfc3339()),
+        page[0].run.run_id
+    );
+    let resp = test_app(state.clone())
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: ApiResponse<Vec<ShardRunResponse>> = json_body(resp).await;
+    let page = body.data.expect("page");
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].run.run_id, shards[0].run_id);
+
+    let resp = test_app(state)
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/shard-sets/{}/runs?after_run_id={}",
+                    set.set_id, shards[0].run_id
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+fn urlencode(s: &str) -> String {
+    s.replace('+', "%2B").replace(':', "%3A")
 }
