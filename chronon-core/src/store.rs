@@ -302,6 +302,64 @@ pub trait SchedulerStore: Send + Sync {
         unsupported("settle_child_set")
     }
 
+    /// Runs of a child set (every attempt), ordered by `child_index` then `attempt`, paged by
+    /// `offset` and `limit`.
+    ///
+    /// The default body returns [`ChrononError::Internal`]; every bundled adapter overrides it.
+    async fn list_runs_in_set(
+        &self,
+        set_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<Run>> {
+        let _ = (set_id, offset, limit);
+        unsupported("list_runs_in_set")
+    }
+
+    /// Cancel every run of the set that is still [`RunStatus::Queued`] and return their ids.
+    ///
+    /// # Contract
+    ///
+    /// One atomic update: a run a worker claimed first is left alone and not returned. Canceled
+    /// runs get `status = canceled` and `finished_at = at`.
+    /// The default body returns [`ChrononError::Internal`]; every bundled adapter overrides it.
+    async fn cancel_queued_runs_in_set(
+        &self,
+        set_id: &str,
+        at: DateTime<Utc>,
+    ) -> Result<Vec<String>> {
+        let _ = (set_id, at);
+        unsupported("cancel_queued_runs_in_set")
+    }
+
+    /// Runs of `job_id` whose [`Run::root_run_id`] is `root_run_id`, optionally only those in
+    /// `status`. Used to find children that already succeeded under a root when a parent is
+    /// retried.
+    ///
+    /// The default body returns [`ChrononError::Internal`]; every bundled adapter overrides it.
+    async fn list_runs_for_root(
+        &self,
+        root_run_id: &str,
+        job_id: &str,
+        status: Option<RunStatus>,
+    ) -> Result<Vec<Run>> {
+        let _ = (root_run_id, job_id, status);
+        unsupported("list_runs_for_root")
+    }
+
+    /// Take a parent run that is waiting on its children, so exactly one caller finishes it.
+    ///
+    /// # Contract
+    ///
+    /// A waiting parent is [`RunStatus::Running`] with no `claimed_by`. When `run_id` is one,
+    /// sets `claimed_by = by` and returns `true`; otherwise changes nothing and returns `false`.
+    /// The check and the write are one atomic step.
+    /// The default body returns [`ChrononError::Internal`]; every bundled adapter overrides it.
+    async fn take_waiting_run(&self, run_id: &str, by: &str) -> Result<bool> {
+        let _ = (run_id, by);
+        unsupported("take_waiting_run")
+    }
+
     /// Persist a new [`ShardSet`]. `set_id` must be unique.
     async fn create_shard_set(&self, set: &ShardSet) -> Result<()> {
         let _ = set;

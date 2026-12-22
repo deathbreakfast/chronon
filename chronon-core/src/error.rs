@@ -118,9 +118,29 @@ pub enum ChrononError {
         limit: String,
     },
 
-    /// Run control (`set_output`) was called on a context with no coordinator behind it.
+    /// Run control (`set_output`, `children`) was called on a context with no coordinator behind it.
     #[error("run control is not available outside a Chronon worker run")]
     RunControlUnavailable,
+
+    /// A parent run's spawn was refused; nothing was written.
+    #[error("spawn of '{child_job}' by run '{parent_run_id}' refused: {reason}")]
+    SpawnRefused {
+        /// The run that tried to spawn.
+        parent_run_id: String,
+        /// Child job name it asked for.
+        child_job: String,
+        /// Why.
+        reason: crate::spawn::SpawnRefusal,
+    },
+
+    /// A spawn named a child actor the parent's actor may not act as; nothing was written.
+    #[error("run '{parent_run_id}' may not start '{child_job}' runs as that actor")]
+    ActorNotAllowed {
+        /// The run that tried to spawn.
+        parent_run_id: String,
+        /// Child job name it asked for.
+        child_job: String,
+    },
 
     /// Identity / actor reconstruction failed when building script context.
     #[error("identity error: {0}")]

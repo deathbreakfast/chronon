@@ -50,7 +50,9 @@ pub fn chronon_status(err: &ChrononError) -> StatusCode {
         | ChrononError::Identity(_)
         | ChrononError::Template { .. }
         | ChrononError::OutputTooLarge { .. }
-        | ChrononError::Cursor { .. } => StatusCode::BAD_REQUEST,
+        | ChrononError::Cursor { .. }
+        | ChrononError::SpawnRefused { .. } => StatusCode::BAD_REQUEST,
+        ChrononError::ActorNotAllowed { .. } => StatusCode::FORBIDDEN,
         ChrononError::ScriptMismatch { .. }
         | ChrononError::JobNameTaken { .. }
         | ChrononError::Busy { .. } => StatusCode::CONFLICT,

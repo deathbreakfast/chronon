@@ -398,15 +398,17 @@ pub mod prelude {
 
     pub use crate::script;
     pub use chronon_core::{
-        ChrononError, ContextFactory, Cursor, CursorOrder, CursorSource, Job, JobRevision,
-        JsonScriptContextFactory, NoOpContextFactory, NoOpScriptContext, OnShardFailure, Result,
-        Run, RunKey, RunStatus, RunTrigger, RunValues, ScheduleKind, SchedulerStore, Script,
+        ChildActor, ChildPolicy, ChildSetHandle, ChildSpec, ChrononError, ContextFactory, Cursor,
+        CursorOrder, CursorSource, Job, JobRevision, JsonScriptContextFactory, NoOpContextFactory,
+        NoOpScriptContext, OnChildFailure, OnParentRetry, OnShardFailure, ParentWaits, Result, Run,
+        RunKey, RunStatus, RunTrigger, RunValues, ScheduleKind, SchedulerStore, Script,
         ScriptContext, ScriptHandle, Sharding, StoreRouter, DEFAULT_STORE_NAME,
     };
     pub use chronon_executor::{Executor, ExecutorEvent, ScriptDescriptor, ScriptRegistry};
     pub use chronon_runtime::{
-        builder, resolve_remote_base_url, Chronon, ChrononBuilder, CoordinatorService,
-        DeploymentShape, JobSummary, RemoteCoordinatorClient, RunControlExt, ShardSetSummary,
+        builder, resolve_remote_base_url, ChildSpawner, Chronon, ChrononBuilder,
+        CoordinatorService, DeploymentShape, JobSummary, RemoteCoordinatorClient, RunControlExt,
+        ShardSetSummary,
     };
     pub use chronon_scheduler::{CronExpr, JobBuilder, Scheduler, SchedulerConfig};
 }

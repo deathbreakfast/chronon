@@ -124,6 +124,76 @@ pub(super) fn settle_child_set(
     Ok(())
 }
 
+pub(super) fn list_runs_in_set(
+    store: &InMemorySchedulerStore,
+    set_id: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<Vec<Run>> {
+    let mut runs: Vec<_> = store
+        .runs
+        .read()
+        .values()
+        .filter(|r| r.child_set_id.as_deref() == Some(set_id))
+        .cloned()
+        .collect();
+    runs.sort_by(|a, b| {
+        a.child_index
+            .cmp(&b.child_index)
+            .then_with(|| a.attempt.cmp(&b.attempt))
+            .then_with(|| a.run_id.cmp(&b.run_id))
+    });
+    Ok(runs.into_iter().skip(offset).take(limit).collect())
+}
+
+pub(super) fn cancel_queued_runs_in_set(
+    store: &InMemorySchedulerStore,
+    set_id: &str,
+    at: DateTime<Utc>,
+) -> Result<Vec<String>> {
+    let mut canceled = Vec::new();
+    for run in store.runs.write().values_mut() {
+        if run.child_set_id.as_deref() == Some(set_id) && run.status == RunStatus::Queued {
+            run.status = RunStatus::Canceled;
+            run.finished_at = Some(at);
+            canceled.push(run.run_id.clone());
+        }
+    }
+    Ok(canceled)
+}
+
+pub(super) fn list_runs_for_root(
+    store: &InMemorySchedulerStore,
+    root_run_id: &str,
+    job_id: &str,
+    status: Option<RunStatus>,
+) -> Result<Vec<Run>> {
+    Ok(store
+        .runs
+        .read()
+        .values()
+        .filter(|r| r.root_run_id.as_deref() == Some(root_run_id))
+        .filter(|r| r.job_id.as_deref() == Some(job_id))
+        .filter(|r| status.is_none_or(|s| r.status == s))
+        .cloned()
+        .collect())
+}
+
+pub(super) fn take_waiting_run(
+    store: &InMemorySchedulerStore,
+    run_id: &str,
+    by: &str,
+) -> Result<bool> {
+    let mut runs = store.runs.write();
+    match runs.get_mut(run_id) {
+        Some(run) if run.status == RunStatus::Running && run.claimed_by.is_none() => {
+            run.claimed_by = Some(by.to_string());
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 pub(super) fn create_shard_set(store: &InMemorySchedulerStore, set: &ShardSet) -> Result<()> {
     let mut sets = store.shard_sets.write();
     if sets.contains_key(&set.set_id) {

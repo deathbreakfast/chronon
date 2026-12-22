@@ -443,6 +443,20 @@ impl Job {
         self.retry_policy_json = serde_json::to_value(policy).unwrap_or_default();
     }
 
+    /// Decode the [`ChildPolicy`](crate::ChildPolicy) from [`Self::parent_limits_json`], or the
+    /// default when it is unset or invalid.
+    pub fn child_policy(&self) -> crate::ChildPolicy {
+        self.parent_limits_json
+            .clone()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default()
+    }
+
+    /// Store `policy` in [`Self::parent_limits_json`].
+    pub fn set_child_policy(&mut self, policy: &crate::ChildPolicy) {
+        self.parent_limits_json = serde_json::to_value(policy).ok();
+    }
+
     /// Persist a typed misfire policy into [`Self::misfire_policy_json`].
     pub fn set_misfire_policy(&mut self, policy: &MisfirePolicy) {
         self.misfire_policy_json = serde_json::to_value(policy).unwrap_or_default();
