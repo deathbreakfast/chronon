@@ -52,16 +52,10 @@ pub async fn handle_executor_event(store: &Arc<dyn SchedulerStore>, event: Execu
                     );
                     return;
                 }
-                run.complete();
                 run.duration_ms = Some(duration_ms);
                 apply_logs(&mut run, logs);
-                if let Err(e) = store.update_run(&run).await {
-                    warn!(
-                        run_id = %run_id,
-                        error = %e,
-                        "failed to persist RunCompleted status"
-                    );
-                }
+                // Executor-dispatched scripts have no run control, so they never spawn.
+                crate::children::complete_run(store, run, false).await;
             }
         }
         ExecutorEvent::RunFailed {

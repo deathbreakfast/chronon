@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use chrono::{DateTime, Utc};
-use chronon_core::{Job, OnBusy, Run, ScheduleKind};
+use chronon_core::{ChildPolicy, ChildSet, Job, OnBusy, Run, ScheduleKind};
 use chronon_runtime::ShardSetSummary;
 
 /// Body for `POST /jobs/upsert`.
@@ -23,6 +23,12 @@ pub struct UpsertJobRequest {
     /// Scheduling mode; defaults to [`ScheduleKindDto::Cron`].
     #[serde(default)]
     pub schedule_kind: ScheduleKindDto,
+    /// Parent job id; required when `schedule_kind` is `child`, refused otherwise.
+    #[serde(default)]
+    pub parent_job_id: Option<String>,
+    /// Child policy for a `child` job; omitted keeps the stored policy (or the default).
+    #[serde(default)]
+    pub child_policy: Option<ChildPolicy>,
     /// Script parameters JSON; defaults to `{}`.
     #[serde(default)]
     pub params: Value,
@@ -72,22 +78,32 @@ pub enum ScheduleKindDto {
     RunOnce,
     /// Only runs triggered via API (`run_now`).
     Manual,
-    /// Spawned by runs of a parent job. Shown in responses only: upserts can't send it,
-    /// because a child job needs its parent's id.
-    #[serde(skip_deserializing)]
+    /// Spawned by runs of a parent job; needs `parent_job_id` on upsert.
     Child,
 }
 
-impl TryFrom<ScheduleKindDto> for ScheduleKind {
-    type Error = chronon_core::ChrononError;
-
-    fn try_from(dto: ScheduleKindDto) -> Result<Self, Self::Error> {
-        match dto {
-            ScheduleKindDto::Cron => Ok(Self::Cron),
-            ScheduleKindDto::RunOnce => Ok(Self::RunOnce),
-            ScheduleKindDto::Manual => Ok(Self::Manual),
-            ScheduleKindDto::Child => Err(chronon_core::ChrononError::ParamError(
-                "schedule_kind 'child' can't be set through upsert".to_string(),
+impl ScheduleKindDto {
+    /// The [`ScheduleKind`] for this wire value; `child` takes `parent_job_id`.
+    ///
+    /// # Errors
+    ///
+    /// [`ChrononError::ParamError`](chronon_core::ChrononError::ParamError) when `child` has no
+    /// `parent_job_id`, or another kind has one.
+    pub fn into_kind(
+        self,
+        parent_job_id: Option<String>,
+    ) -> Result<ScheduleKind, chronon_core::ChrononError> {
+        let parent = parent_job_id.filter(|id| !id.trim().is_empty());
+        match (self, parent) {
+            (Self::Cron, None) => Ok(ScheduleKind::Cron),
+            (Self::RunOnce, None) => Ok(ScheduleKind::RunOnce),
+            (Self::Manual, None) => Ok(ScheduleKind::Manual),
+            (Self::Child, Some(parent_job_id)) => Ok(ScheduleKind::Child { parent_job_id }),
+            (Self::Child, None) => Err(chronon_core::ChrononError::ParamError(
+                "schedule_kind 'child' needs parent_job_id".to_string(),
+            )),
+            (_, Some(_)) => Err(chronon_core::ChrononError::ParamError(
+                "parent_job_id is only valid with schedule_kind 'child'".to_string(),
             )),
         }
     }
@@ -135,15 +151,28 @@ pub struct JobResponse {
     /// What a tick or Run now does when every slot is busy.
     #[serde(default)]
     pub on_busy: OnBusy,
+    /// Parent job id when `schedule_kind` is `child`.
+    #[serde(default)]
+    pub parent_job_id: Option<String>,
+    /// Child policy when `schedule_kind` is `child`.
+    #[serde(default)]
+    pub child_policy: Option<ChildPolicy>,
 }
 
 impl From<Job> for JobResponse {
     fn from(job: Job) -> Self {
+        let child_policy =
+            matches!(job.schedule_kind, ScheduleKind::Child { .. }).then(|| job.child_policy());
         Self {
             job_id: job.job_id,
             job_name: job.job_name,
             script_name: job.script_name,
             enabled: job.enabled,
+            parent_job_id: match &job.schedule_kind {
+                ScheduleKind::Child { parent_job_id } => Some(parent_job_id.clone()),
+                _ => None,
+            },
+            child_policy,
             schedule_kind: job.schedule_kind.into(),
             cron_expr: job.cron_expr,
             timezone: job.timezone,
@@ -194,6 +223,23 @@ pub struct RunResponse {
     /// Worker that claimed the run (`{instance}:{pool}:{slot}`).
     #[serde(default)]
     pub claimed_by: Option<String>,
+    /// Run that spawned this one, for child runs.
+    #[serde(default)]
+    pub parent_run_id: Option<String>,
+    /// Child set this run belongs to.
+    #[serde(default)]
+    pub child_set_id: Option<String>,
+    /// The run's values (`run`, `job`, `root`, `parent`, `child`, ...).
+    ///
+    /// Unlike the rest of this response, this can hold caller data: the parent's params
+    /// (`parent.params`) and each child's item (`child.item`), which for a `FromItem` child
+    /// set includes the child's actor JSON. Admin routes only; revision snapshots redact
+    /// actor and params, these values are returned as stored.
+    #[serde(default)]
+    pub run_values: Value,
+    /// Values the run published with `set_output` (script-chosen, returned as stored).
+    #[serde(default)]
+    pub outputs: Value,
 }
 
 impl From<Run> for RunResponse {
@@ -210,8 +256,60 @@ impl From<Run> for RunResponse {
             attempt: run.attempt,
             pool_id: run.pool_id,
             claimed_by: run.claimed_by,
+            parent_run_id: run.parent_run_id,
+            child_set_id: run.child_set_id,
+            run_values: run.run_values_json,
+            outputs: run.outputs_json,
         }
     }
+}
+
+/// A child set from `GET /runs/{id}/child-sets`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ChildSetResponse {
+    /// Set id.
+    pub set_id: String,
+    /// Run that spawned the set.
+    pub parent_run_id: String,
+    /// Job whose runs make up the set.
+    pub child_job_id: String,
+    /// Children in the set.
+    pub count: u32,
+    /// Children that succeeded.
+    pub succeeded: u32,
+    /// Children that failed after their last attempt.
+    pub failed: u32,
+    /// Children that never ran (skipped on a parent retry, or canceled).
+    pub skipped: u32,
+    /// When the last child finished (RFC3339).
+    pub settled_at: Option<String>,
+    /// When the set was spawned (RFC3339).
+    pub created_at: String,
+}
+
+impl From<ChildSet> for ChildSetResponse {
+    fn from(set: ChildSet) -> Self {
+        Self {
+            set_id: set.set_id,
+            parent_run_id: set.parent_run_id,
+            child_job_id: set.child_job_id,
+            count: set.count,
+            succeeded: set.succeeded,
+            failed: set.failed,
+            skipped: set.skipped,
+            settled_at: set.settled_at.map(|t| t.to_rfc3339()),
+            created_at: set.created_at.to_rfc3339(),
+        }
+    }
+}
+
+/// Query params for `GET /child-sets/{id}/runs`.
+#[derive(Debug, Default, Deserialize)]
+pub struct PageQuery {
+    /// Pagination offset; defaults to 0.
+    pub offset: Option<usize>,
+    /// Page size; defaults to 100, capped at [`chronon_core::MAX_LIST_LIMIT`] (1000).
+    pub limit: Option<usize>,
 }
 
 /// Registered script metadata from `GET /scripts`.

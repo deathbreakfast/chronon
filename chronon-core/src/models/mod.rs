@@ -3,6 +3,7 @@
 //! These models represent the persisted state of jobs, runs, and revisions
 //! in the persistence.
 
+mod child_policy;
 mod child_set;
 mod job;
 mod lease;
@@ -14,6 +15,7 @@ mod script;
 mod shard_set;
 mod worker;
 
+pub use child_policy::{ChildActor, ChildPolicy, OnChildFailure, OnParentRetry, ParentWaits};
 pub use child_set::{ChildOutcome, ChildSet};
 pub use job::{
     Cursor, CursorOrder, Job, MisfirePolicy, OnBusy, OnShardFailure, RetryPolicy, ScheduleKind,

@@ -147,6 +147,36 @@ impl SchedulerStore for InMemorySchedulerStore {
         sets::settle_child_set(self, set_id, at)
     }
 
+    async fn list_runs_in_set(
+        &self,
+        set_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<Run>> {
+        sets::list_runs_in_set(self, set_id, offset, limit)
+    }
+
+    async fn cancel_queued_runs_in_set(
+        &self,
+        set_id: &str,
+        at: DateTime<Utc>,
+    ) -> Result<Vec<String>> {
+        sets::cancel_queued_runs_in_set(self, set_id, at)
+    }
+
+    async fn list_runs_for_root(
+        &self,
+        root_run_id: &str,
+        job_id: &str,
+        status: Option<RunStatus>,
+    ) -> Result<Vec<Run>> {
+        sets::list_runs_for_root(self, root_run_id, job_id, status)
+    }
+
+    async fn take_waiting_run(&self, run_id: &str, by: &str) -> Result<bool> {
+        sets::take_waiting_run(self, run_id, by)
+    }
+
     async fn create_shard_set(&self, set: &ShardSet) -> Result<()> {
         sets::create_shard_set(self, set)
     }

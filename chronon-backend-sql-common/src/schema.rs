@@ -263,7 +263,7 @@ fn schema_table_ddls() -> [&'static str; 9] {
     ]
 }
 
-fn schema_index_ddls() -> [&'static str; 10] {
+fn schema_index_ddls() -> [&'static str; 11] {
     [
         "CREATE INDEX IF NOT EXISTS chronon_job_name ON chronon_job (job_name)",
         "CREATE INDEX IF NOT EXISTS chronon_job_due_partitions ON chronon_job (next_run_at, partition_hash)
@@ -275,6 +275,7 @@ fn schema_index_ddls() -> [&'static str; 10] {
         "CREATE INDEX IF NOT EXISTS chronon_job_revision_job ON chronon_job_revision (job_id, revision_number)",
         "CREATE INDEX IF NOT EXISTS chronon_run_job_status ON chronon_run (job_id, status)",
         "CREATE INDEX IF NOT EXISTS chronon_run_child_set ON chronon_run (child_set_id)",
+        "CREATE INDEX IF NOT EXISTS chronon_run_root_job ON chronon_run (root_run_id, job_id)",
         "CREATE INDEX IF NOT EXISTS chronon_child_set_parent ON chronon_child_set (parent_run_id)",
         "CREATE INDEX IF NOT EXISTS chronon_shard_set_parent ON chronon_shard_set (parent_run_id)",
     ]

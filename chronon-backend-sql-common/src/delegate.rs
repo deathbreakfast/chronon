@@ -210,6 +210,42 @@ macro_rules! delegate_scheduler_store {
                 self.$field.settle_child_set(set_id, at).await
             }
 
+            async fn list_runs_in_set(
+                &self,
+                set_id: &str,
+                offset: usize,
+                limit: usize,
+            ) -> ::chronon_core::Result<Vec<::chronon_core::models::Run>> {
+                self.$field.list_runs_in_set(set_id, offset, limit).await
+            }
+
+            async fn cancel_queued_runs_in_set(
+                &self,
+                set_id: &str,
+                at: ::chrono::DateTime<::chrono::Utc>,
+            ) -> ::chronon_core::Result<Vec<String>> {
+                self.$field.cancel_queued_runs_in_set(set_id, at).await
+            }
+
+            async fn list_runs_for_root(
+                &self,
+                root_run_id: &str,
+                job_id: &str,
+                status: Option<::chronon_core::models::RunStatus>,
+            ) -> ::chronon_core::Result<Vec<::chronon_core::models::Run>> {
+                self.$field
+                    .list_runs_for_root(root_run_id, job_id, status)
+                    .await
+            }
+
+            async fn take_waiting_run(
+                &self,
+                run_id: &str,
+                by: &str,
+            ) -> ::chronon_core::Result<bool> {
+                self.$field.take_waiting_run(run_id, by).await
+            }
+
             async fn create_shard_set(
                 &self,
                 set: &::chronon_core::models::ShardSet,

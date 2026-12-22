@@ -6,10 +6,13 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use chronon_core::error::{ChrononError, Result};
-use chronon_core::models::{ChildOutcome, ChildSet, Run, ShardSet};
+use chronon_core::models::{ChildOutcome, ChildSet, Run, RunStatus, ShardSet};
 
 use crate::error_map::map_err;
-use crate::row::{encode_json, encode_json_opt, row_to_child_set, row_to_shard_set, RunRow};
+use crate::row::{
+    encode_json, encode_json_opt, row_to_child_set, row_to_run, row_to_shard_set,
+    run_status_to_str, RunRow,
+};
 use crate::runs::{bind_run_insert, map_duplicate_run, INSERT_RUN_SQL};
 use crate::{
     bind_sql, sql_execute, sql_execute_rows, sql_fetch_all_map, sql_fetch_one_map,
@@ -164,6 +167,100 @@ pub(crate) async fn settle_child_set(
         "UPDATE chronon_child_set SET settled_at = ? WHERE set_id = ? AND settled_at IS NULL",
     );
     sql_execute!(store, &sql, |q| q.bind(at).bind(set_id))
+}
+
+pub(crate) async fn list_runs_in_set(
+    store: &SqlSchedulerStore,
+    set_id: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<Vec<Run>> {
+    let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let sql = bind_sql(
+        store.dialect,
+        "SELECT * FROM chronon_run WHERE child_set_id = ?
+         ORDER BY child_index ASC, attempt ASC, run_id ASC LIMIT ? OFFSET ?",
+    );
+    sql_fetch_all_map!(
+        store,
+        &sql,
+        |q| q.bind(set_id).bind(limit).bind(offset),
+        |r| row_to_run(r)
+    )
+}
+
+pub(crate) async fn cancel_queued_runs_in_set(
+    store: &SqlSchedulerStore,
+    set_id: &str,
+    at: DateTime<Utc>,
+) -> Result<Vec<String>> {
+    let sql = bind_sql(
+        store.dialect,
+        "UPDATE chronon_run SET status = 'canceled', finished_at = ?
+         WHERE child_set_id = ? AND status = 'queued'
+         RETURNING run_id",
+    );
+    let rows: Vec<(String,)> = match &store.pool {
+        SqlPool::Sqlite(pool) => sqlx::query_as(&sql)
+            .bind(at)
+            .bind(set_id)
+            .fetch_all(pool)
+            .await
+            .map_err(map_err)?,
+        SqlPool::Postgres(pool) => sqlx::query_as(&sql)
+            .bind(at)
+            .bind(set_id)
+            .fetch_all(pool)
+            .await
+            .map_err(map_err)?,
+    };
+    Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
+pub(crate) async fn list_runs_for_root(
+    store: &SqlSchedulerStore,
+    root_run_id: &str,
+    job_id: &str,
+    status: Option<RunStatus>,
+) -> Result<Vec<Run>> {
+    if let Some(status) = status {
+        let sql = bind_sql(
+            store.dialect,
+            "SELECT * FROM chronon_run WHERE root_run_id = ? AND job_id = ? AND status = ?",
+        );
+        sql_fetch_all_map!(
+            store,
+            &sql,
+            |q| q
+                .bind(root_run_id)
+                .bind(job_id)
+                .bind(run_status_to_str(status)),
+            |r| row_to_run(r)
+        )
+    } else {
+        let sql = bind_sql(
+            store.dialect,
+            "SELECT * FROM chronon_run WHERE root_run_id = ? AND job_id = ?",
+        );
+        sql_fetch_all_map!(store, &sql, |q| q.bind(root_run_id).bind(job_id), |r| {
+            row_to_run(r)
+        })
+    }
+}
+
+pub(crate) async fn take_waiting_run(
+    store: &SqlSchedulerStore,
+    run_id: &str,
+    by: &str,
+) -> Result<bool> {
+    let sql = bind_sql(
+        store.dialect,
+        "UPDATE chronon_run SET claimed_by = ?
+         WHERE run_id = ? AND status = 'running' AND claimed_by IS NULL",
+    );
+    let rows = sql_execute_rows!(store, &sql, |q| q.bind(by).bind(run_id))?;
+    Ok(rows == 1)
 }
 
 pub(crate) async fn create_shard_set(store: &SqlSchedulerStore, set: &ShardSet) -> Result<()> {

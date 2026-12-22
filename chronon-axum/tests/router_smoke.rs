@@ -1204,3 +1204,131 @@ async fn list_shard_runs_pages_newest_first() {
 fn urlencode(s: &str) -> String {
     s.replace('+', "%2B").replace(':', "%3A")
 }
+
+async fn upsert_child(
+    app: Router,
+    body: serde_json::Value,
+) -> (StatusCode, ApiResponse<JobResponse>) {
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/jobs/upsert")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    (status, json_body(resp).await)
+}
+
+#[tokio::test]
+async fn upsert_child_job_takes_parent_and_policy() {
+    let state = test_state();
+    let parent = seed_job(&state, "parent").await;
+    let (status, parsed) = upsert_child(
+        test_app(state.clone()),
+        serde_json::json!({
+            "job_name": "part",
+            "script_name": "test_script",
+            "schedule_kind": "child",
+            "parent_job_id": parent.job_id,
+            "on_busy": "skip",
+            "params": {"i": "{child.index}"},
+            "child_policy": {"on_child_failure": "fail_parent", "then": "report-id"},
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{:?}", parsed.error);
+    let job = parsed.data.unwrap();
+    assert!(matches!(
+        job.schedule_kind,
+        chronon_axum::ScheduleKindDto::Child
+    ));
+    assert_eq!(job.parent_job_id.as_deref(), Some(parent.job_id.as_str()));
+    assert_eq!(job.on_busy, OnBusy::Queue, "child jobs always queue");
+    let policy = job.child_policy.unwrap();
+    assert_eq!(
+        policy.on_child_failure,
+        chronon_core::OnChildFailure::FailParent
+    );
+    assert_eq!(policy.then.as_deref(), Some("report-id"));
+}
+
+#[tokio::test]
+async fn upsert_child_job_refuses_bad_parents() {
+    let state = test_state();
+    let (status, _) = upsert_child(
+        test_app(state.clone()),
+        serde_json::json!({"job_name": "a", "script_name": "test_script", "schedule_kind": "child"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "child needs parent_job_id");
+    let (status, _) = upsert_child(
+        test_app(state.clone()),
+        serde_json::json!({"job_name": "b", "script_name": "test_script",
+            "schedule_kind": "child", "parent_job_id": "missing"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "parent must exist");
+    let (status, _) = upsert_child(
+        test_app(state),
+        serde_json::json!({"job_name": "c", "script_name": "test_script",
+            "cron_expr": "0 0 * * * *", "child_policy": {}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "policy needs a child job");
+}
+
+#[tokio::test]
+async fn child_set_routes_list_sets_and_their_runs() {
+    let state = test_state();
+    let parent_job = seed_job(&state, "parent").await;
+    let parent = seed_run(&state, &parent_job).await;
+    let store = state.chronon.coordinator.store();
+    let set = chronon_core::ChildSet::new(&parent.run_id, "child-job", 2);
+    let runs: Vec<Run> = (0..2)
+        .map(|i| {
+            let mut run = Run::for_job("child-job", "test_script", chrono::Utc::now());
+            run.parent_run_id = Some(parent.run_id.clone());
+            run.child_index = Some(i);
+            run.child_set_id = Some(set.set_id.clone());
+            run.run_values_json = serde_json::json!({"child": {"index": i}});
+            run
+        })
+        .collect();
+    store.create_child_set_with_runs(&set, &runs).await.unwrap();
+
+    let resp = test_app(state.clone())
+        .oneshot(
+            Request::builder()
+                .uri(format!("/runs/{}/child-sets", parent.run_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sets: ApiResponse<Vec<chronon_axum::ChildSetResponse>> = json_body(resp).await;
+    let sets = sets.data.unwrap();
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0].count, 2);
+
+    let resp = test_app(state)
+        .oneshot(
+            Request::builder()
+                .uri(format!("/child-sets/{}/runs?offset=1&limit=5", set.set_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page: ApiResponse<Vec<RunResponse>> = json_body(resp).await;
+    let page = page.data.unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].child_set_id.as_deref(), Some(set.set_id.as_str()));
+    assert_eq!(page[0].run_values["child"]["index"], 1);
+}

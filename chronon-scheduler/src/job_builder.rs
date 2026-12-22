@@ -39,8 +39,8 @@
 
 use chrono::{DateTime, Utc};
 use chronon_core::{
-    ChrononError, Job, JobShape, MisfirePolicy, OnBusy, Result, RetryPolicy, ScheduleKind,
-    ScriptHandle, Sharding, Template,
+    ChildPolicy, ChrononError, Job, JobShape, MisfirePolicy, OnBusy, Result, RetryPolicy,
+    ScheduleKind, ScriptHandle, Sharding, Template,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -76,6 +76,7 @@ pub struct JobBuilder<P> {
     retry_policy: RetryPolicy,
     misfire_policy: MisfirePolicy,
     sharding: Option<Sharding>,
+    child_policy: Option<ChildPolicy>,
 }
 
 impl<P> JobBuilder<P>
@@ -103,6 +104,7 @@ where
             retry_policy: RetryPolicy::default(),
             misfire_policy: MisfirePolicy::default(),
             sharding: None,
+            child_policy: None,
         }
     }
 
@@ -178,11 +180,41 @@ where
     }
 
     /// Make this a child job of `parent_job_id`: never due on its own, runs are spawned by
-    /// runs of the parent job.
+    /// runs of the parent job (`ctx.children(name).spawn(..)`).
+    ///
+    /// A child job always queues when its Runs at once is full: [`Self::build`] sets
+    /// [`OnBusy::Queue`] whatever [`Self::on_busy`] said, so no spawned child is dropped.
     pub fn child_of(mut self, parent_job_id: impl Into<String>) -> Self {
         self.schedule_kind = ScheduleKind::Child {
             parent_job_id: parent_job_id.into(),
         };
+        self
+    }
+
+    /// Set how this child job's sets relate to the parent run that spawns them: whether the
+    /// parent waits, what a failed child does, what a parent retry does, the `then` job, and
+    /// who each child runs as. Only valid with [`Self::child_of`].
+    ///
+    /// ```
+    /// use chronon_core::{ChildPolicy, OnBusy, OnChildFailure, ScriptHandle};
+    /// use chronon_scheduler::JobBuilder;
+    ///
+    /// let handle = ScriptHandle::<()>::new("reindex_part");
+    /// let job = JobBuilder::new(&handle)
+    ///     .name("reindex-part")
+    ///     .child_of("reindex-job-id")
+    ///     .concurrency(5)
+    ///     .children(ChildPolicy {
+    ///         on_child_failure: OnChildFailure::FailParent,
+    ///         ..ChildPolicy::default()
+    ///     })
+    ///     .build()
+    ///     .unwrap();
+    /// assert_eq!(job.on_busy, OnBusy::Queue);
+    /// assert_eq!(job.child_policy().on_child_failure, OnChildFailure::FailParent);
+    /// ```
+    pub fn children(mut self, policy: ChildPolicy) -> Self {
+        self.child_policy = Some(policy);
         self
     }
 
@@ -301,6 +333,8 @@ where
     /// - [`ChrononError::Template`] when the params hold a malformed `{name}` placeholder, an
     ///   unknown run value, or one the job's shape can't have
     /// - [`ChrononError::ParamError`] when a [`Sharding`] has `rows_per_shard` of 0
+    /// - [`ChrononError::ParamError`] when [`Self::children`] is set on a job that isn't a
+    ///   [`Self::child_of`] job
     pub fn build(self) -> Result<Job> {
         let job_name = self
             .job_name
@@ -341,6 +375,14 @@ where
         job.params_json = params_json;
         job.concurrency = self.concurrency;
         job.on_busy = self.on_busy;
+        if let ScheduleKind::Child { .. } = job.schedule_kind {
+            job.on_busy = OnBusy::Queue;
+            job.set_child_policy(&self.child_policy.unwrap_or_default());
+        } else if self.child_policy.is_some() {
+            return Err(ChrononError::ParamError(
+                "a child policy needs a child job (child_of)".to_string(),
+            ));
+        }
         job.timeout_ms = self.timeout_ms;
         job.retry_policy_json = serde_json::to_value(&self.retry_policy)?;
         job.misfire_policy_json = serde_json::to_value(&self.misfire_policy)?;
@@ -365,6 +407,48 @@ where
 mod tests {
     use super::*;
     use chrono::TimeZone;
+    use chronon_core::{ChildActor, OnChildFailure, ParentWaits};
+
+    #[test]
+    fn child_of_forces_queue_and_stores_the_policy() {
+        let handle = ScriptHandle::<()>::new("part");
+        let policy = ChildPolicy {
+            parent_waits: ParentWaits::Never,
+            on_child_failure: OnChildFailure::StopSiblings,
+            then: Some("report".into()),
+            actor: ChildActor::ServiceUser("svc".into()),
+            ..ChildPolicy::default()
+        };
+        let job = JobBuilder::new(&handle)
+            .name("part")
+            .on_busy(OnBusy::Skip)
+            .child_of("parent-id")
+            .children(policy.clone())
+            .build()
+            .expect("build");
+        assert_eq!(job.on_busy, OnBusy::Queue);
+        assert_eq!(job.child_policy(), policy);
+
+        let plain = JobBuilder::new(&handle)
+            .name("part")
+            .child_of("parent-id")
+            .build()
+            .expect("build");
+        assert_eq!(plain.child_policy(), ChildPolicy::default());
+        assert!(plain.parent_limits_json.is_some());
+    }
+
+    #[test]
+    fn children_without_child_of_is_refused() {
+        let handle = ScriptHandle::<()>::new("part");
+        let err = JobBuilder::new(&handle)
+            .name("part")
+            .manual()
+            .children(ChildPolicy::default())
+            .build()
+            .unwrap_err();
+        assert!(matches!(err, ChrononError::ParamError(_)));
+    }
 
     #[test]
     fn build_cron_sets_schedule_and_next_run() {

@@ -41,6 +41,7 @@ pub mod redact;
 pub mod router;
 pub mod run_values;
 pub mod sanitize;
+pub mod spawn;
 pub mod store;
 pub mod template;
 
@@ -55,16 +56,17 @@ pub use actor_policy::{
 };
 pub use context::{
     ContextFactory, IdentityError, JsonScriptContextFactory, NoOpContextFactory, NoOpScriptContext,
-    RunControl, RunControlFuture, ScriptContext,
+    RunControl, RunControlFuture, ScriptContext, SpawnFuture,
 };
 pub use cursor::{CursorSource, CursorSources};
 pub use error::{ChrononError, Result, TemplateErrorReason};
 pub use handle::ScriptHandle;
 pub use models::{
-    ChildOutcome, ChildSet, Cursor, CursorOrder, Job, JobRevision, Lease, MisfirePolicy, OnBusy,
-    OnShardFailure, PartitionAssignment, RetryPolicy, Run, RunKey, RunStatus, ScheduleKind,
-    SchedulerLeader, Script, ShardSet, Sharding, Worker, WorkerStatus, MAX_JOB_CONCURRENCY,
-    MAX_LIST_LIMIT, MAX_RETRY_ATTEMPTS, MAX_RETRY_DELAY_MS, MAX_TIMEOUT_MS,
+    ChildActor, ChildOutcome, ChildPolicy, ChildSet, Cursor, CursorOrder, Job, JobRevision, Lease,
+    MisfirePolicy, OnBusy, OnChildFailure, OnParentRetry, OnShardFailure, ParentWaits,
+    PartitionAssignment, RetryPolicy, Run, RunKey, RunStatus, ScheduleKind, SchedulerLeader,
+    Script, ShardSet, Sharding, Worker, WorkerStatus, MAX_JOB_CONCURRENCY, MAX_LIST_LIMIT,
+    MAX_RETRY_ATTEMPTS, MAX_RETRY_DELAY_MS, MAX_TIMEOUT_MS,
 };
 pub use redact::{redact_credentials_in_text, redact_endpoint};
 pub use router::{default_store_from_global, StoreRouter, DEFAULT_STORE_NAME};
@@ -73,5 +75,6 @@ pub use run_values::{
     ShardValues,
 };
 pub use sanitize::{sanitize_error_message, MAX_ERROR_MESSAGE_CHARS};
+pub use spawn::{ChildSetHandle, ChildSpec, IntoChildSpecs, SpawnRefusal, MAX_CHILDREN};
 pub use store::SchedulerStore;
 pub use template::{fill_new_run, JobShape, Template, RUN_VALUE_NAMES};
