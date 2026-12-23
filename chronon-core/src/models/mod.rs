@@ -28,5 +28,5 @@ pub use revision::JobRevision;
 pub use run::{Run, RunKey, RunStatus};
 pub use scheduler_leader::SchedulerLeader;
 pub use script::Script;
-pub use shard_set::ShardSet;
+pub use shard_set::{ShardSet, ShardSetSummary};
 pub use worker::{Worker, WorkerStatus};

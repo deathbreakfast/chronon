@@ -50,6 +50,18 @@ pub trait CursorSource: Send + Sync {
     fn is_indexed(&self, field: &str) -> bool;
 }
 
+/// One registered cursor field as a form shows it: whether it's indexed and the values it
+/// holds today.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CursorFieldInfo {
+    /// Field name, such as `Photo.id`.
+    pub field: String,
+    /// Whether the field is indexed. Saving a sharded job over an unindexed field fails.
+    pub indexed: bool,
+    /// Lowest and highest values today, or `None` when there are no rows.
+    pub bounds: Option<(Value, Value)>,
+}
+
 /// Cursor sources by field name, as registered on the runtime builder.
 #[derive(Clone, Default)]
 pub struct CursorSources {
@@ -80,6 +92,33 @@ impl CursorSources {
     /// Source registered for `field`.
     pub fn get(&self, field: &str) -> Option<&Arc<dyn CursorSource>> {
         self.sources.get(field)
+    }
+
+    /// Registered field names, sorted.
+    pub fn fields(&self) -> Vec<&str> {
+        let mut fields: Vec<&str> = self.sources.keys().map(String::as_str).collect();
+        fields.sort_unstable();
+        fields
+    }
+
+    /// Every registered field with whether it's indexed and its bounds today, sorted by field.
+    ///
+    /// # Errors
+    ///
+    /// The first error a source returns from [`CursorSource::bounds`].
+    pub async fn describe(&self) -> Result<Vec<CursorFieldInfo>> {
+        let mut out = Vec::with_capacity(self.sources.len());
+        for field in self.fields() {
+            let Some(source) = self.get(field) else {
+                continue;
+            };
+            out.push(CursorFieldInfo {
+                field: field.to_string(),
+                indexed: source.is_indexed(field),
+                bounds: source.bounds(field).await?,
+            });
+        }
+        Ok(out)
     }
 
     /// Check that a sharded job can be walked. Jobs that aren't sharded pass.
@@ -149,6 +188,37 @@ mod tests {
             on_shard_failure: OnShardFailure::Continue,
         });
         job
+    }
+
+    #[test]
+    fn fields_are_sorted() {
+        let mut sources = CursorSources::new();
+        sources.insert("Photo.uploaded_at", Arc::new(Fixed { indexed: false }));
+        sources.insert("Photo.id", Arc::new(Fixed { indexed: true }));
+        assert_eq!(sources.fields(), vec!["Photo.id", "Photo.uploaded_at"]);
+    }
+
+    #[tokio::test]
+    async fn describe_reports_index_and_bounds() {
+        let mut sources = CursorSources::new();
+        sources.insert("Photo.uploaded_at", Arc::new(Fixed { indexed: false }));
+        sources.insert("Photo.id", Arc::new(Fixed { indexed: true }));
+        let fields = sources.describe().await.unwrap();
+        assert_eq!(
+            fields,
+            vec![
+                CursorFieldInfo {
+                    field: "Photo.id".into(),
+                    indexed: true,
+                    bounds: Some((json!(1), json!(10))),
+                },
+                CursorFieldInfo {
+                    field: "Photo.uploaded_at".into(),
+                    indexed: false,
+                    bounds: Some((json!(1), json!(10))),
+                },
+            ]
+        );
     }
 
     #[test]
