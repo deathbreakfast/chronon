@@ -306,7 +306,7 @@
 //! parameter, or `{child.index}` in a params template. The names are listed in
 //! [`RUN_VALUE_NAMES`](chronon_core::RUN_VALUE_NAMES). Control calls on the context
 //! (`set_output`, `checkpoint`, `children`) come from
-//! [`RunControlExt`](chronon_runtime::RunControlExt).
+//! [`RunControlExt`].
 //!
 //! A parent that spawns 50 children, five at a time, and a child that binds its slice:
 //!
