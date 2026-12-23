@@ -155,7 +155,41 @@ pub struct ShardValues {
 /// Every run value a script can read through [`ScriptContext::run`](crate::ScriptContext::run).
 ///
 /// Stored on [`Run::run_values_json`]. `parent`, `child` and `shard` are `None` for a top-level
-/// run.
+/// run. [`RUN_VALUE_NAMES`](crate::RUN_VALUE_NAMES) lists the same facts by the names templates
+/// and `#[bind]` use, such as `child.index` for `values.child.index`.
+///
+/// # Examples
+///
+/// A script reads its place in a child set or shard set from [`ScriptContext::run`](crate::ScriptContext::run):
+///
+/// ```
+/// use chronon_core::{Result, ScriptContext};
+///
+/// async fn slice(ctx: Box<dyn ScriptContext>) -> Result<()> {
+///     let values = ctx.run();
+///     if let Some(child) = &values.child {
+///         // The same numbers `#[bind("child.index")]` and `#[bind("child.count")]` give.
+///         println!("part {} of {}", child.index, child.count);
+///     }
+///     if let Some(shard) = &values.shard {
+///         println!("ids {}..{}", shard.start, shard.end);
+///     }
+///     Ok(())
+/// }
+/// ```
+///
+/// A top-level run has neither:
+///
+/// ```
+/// use chrono::Utc;
+/// use chronon_core::{Job, Run, RunValues};
+///
+/// let job = Job::new("nightly", "cleanup");
+/// let run = Run::for_job(&job.job_id, "cleanup", Utc::now());
+/// let values = RunValues::from_run(&run, &job);
+/// assert_eq!(values.depth, 0);
+/// assert!(values.parent.is_none() && values.child.is_none() && values.shard.is_none());
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunValues {
     /// The run itself.

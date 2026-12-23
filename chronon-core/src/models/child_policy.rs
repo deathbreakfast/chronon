@@ -18,6 +18,24 @@ use serde::{Deserialize, Serialize};
 /// assert_eq!(policy.on_child_failure, OnChildFailure::Continue);
 /// assert!(policy.then.is_none());
 /// ```
+///
+/// Fail the parent when any child fails, and start a follow-up job once the set settles:
+///
+/// ```
+/// use chronon_core::{ChildPolicy, Job, OnChildFailure, ParentWaits};
+///
+/// let mut child = Job::new("reindex-part", "reindex_part");
+/// child.set_child_policy(&ChildPolicy {
+///     on_child_failure: OnChildFailure::FailParent,
+///     then: Some("notify-job-id".into()),
+///     ..ChildPolicy::default()
+/// });
+///
+/// let policy = child.child_policy();
+/// assert_eq!(policy.on_child_failure, OnChildFailure::FailParent);
+/// assert_eq!(policy.parent_waits, ParentWaits::ForAll);
+/// assert_eq!(policy.then.as_deref(), Some("notify-job-id"));
+/// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildPolicy {
     /// Whether the parent run stays open until its sets settle.
