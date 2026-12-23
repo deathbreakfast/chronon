@@ -29,6 +29,29 @@ use serde_json::Value;
 pub const MAX_CHILDREN: u32 = 10_000;
 
 /// One entry of a spawn request.
+///
+/// Spawn 50 interchangeable children, told apart by `{child.index}`, or one child per item with
+/// its own `{child.key}` and `{child.item.*}`. A single spawn can't mix the two.
+///
+/// # Examples
+///
+/// ```
+/// use chronon_core::{ChildSpec, IntoChildSpecs};
+/// use serde_json::json;
+///
+/// // 50 children: index 0 to 49, count 50.
+/// let specs = ChildSpec::count(50).into_child_specs();
+/// assert_eq!(specs, vec![ChildSpec::Count(50)]);
+///
+/// // One child per family, each carrying its item.
+/// let specs = ["f1", "f2"]
+///     .map(|id| ChildSpec::keyed(id).item(json!({ "family_id": id })))
+///     .into_child_specs();
+/// assert_eq!(
+///     specs[0],
+///     ChildSpec::Keyed { key: "f1".into(), item: Some(json!({ "family_id": "f1" })) }
+/// );
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChildSpec {
     /// `n` children with no key or item (`{child.index}` tells them apart).
