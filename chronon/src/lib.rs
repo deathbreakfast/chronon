@@ -284,6 +284,69 @@
 //! Storage wiring: [Embedded](#embedded-one-process) (mem below; other backends on adapter
 //! crates) and [Coordinator–worker](#coordinator-worker-split) (link table).
 //!
+//! # Child jobs and shards
+//!
+//! Two ways to split one job's work into many runs, and one limit that governs both.
+//!
+//! - **Child jobs.** A parent run spawns a set of child runs with
+//!   [`ctx.children(..).spawn(..)`](chronon_runtime::RunControlExt::children). Each child is told
+//!   its place in the set through run values such as `child.index` and `child.count`.
+//!   [`ChildSpec`](chronon_core::ChildSpec) says what to spawn and
+//!   [`ChildPolicy`](chronon_core::ChildPolicy) says what the set means for the parent.
+//! - **Shards.** A job with [`Sharding`](chronon_core::Sharding) walks a cursor field in ranges,
+//!   one shard run per range. A shard saves its position with
+//!   [`ctx.checkpoint(..)`](chronon_runtime::RunControlExt::checkpoint) and resumes from
+//!   `shard.resume_from` after a retry or when its paused set is resumed.
+//! - **Runs at once.** `JobBuilder::concurrency` is a job-wide limit enforced when a worker
+//!   claims a run, and [`OnBusy`](chronon_core::OnBusy) says what a run does when every slot is
+//!   busy.
+//!
+//! Run values are the facts a run can read about itself and its place in a set:
+//! [`RunValues`](chronon_core::RunValues) in code, `#[bind("child.index")]` on a script
+//! parameter, or `{child.index}` in a params template. The names are listed in
+//! [`RUN_VALUE_NAMES`](chronon_core::RUN_VALUE_NAMES). Control calls on the context
+//! (`set_output`, `checkpoint`, `children`) come from
+//! [`RunControlExt`].
+//!
+//! A parent that spawns 50 children, five at a time, and a child that binds its slice:
+//!
+//! ```
+//! use chronon::prelude::*;
+//!
+//! #[chronon::script(name = "reindex")]
+//! async fn reindex(ctx: Box<dyn ScriptContext>) -> chronon::Result<()> {
+//!     ctx.set_output("snapshot_at", "2026-11-24T00:00:00Z").await?;
+//!     ctx.children("reindex-part").spawn(ChildSpec::count(50)).await?;
+//!     Ok(())
+//! }
+//!
+//! #[chronon::script(name = "reindex_part")]
+//! async fn reindex_part(
+//!     ctx: Box<dyn ScriptContext>,
+//!     #[bind("child.index")] part: u32,
+//!     #[bind("child.count")] parts: u32,
+//! ) -> chronon::Result<()> {
+//!     // SELECT ... WHERE id % parts = part
+//!     let _ = (ctx, part, parts);
+//!     Ok(())
+//! }
+//!
+//! # fn jobs() -> chronon::Result<(Job, Job)> {
+//! let parent = JobBuilder::new(&reindex()).name("reindex").manual().build()?;
+//! let child = JobBuilder::new(&reindex_part())
+//!     .name("reindex-part")
+//!     .child_of(&parent.job_id)
+//!     .concurrency(5)
+//!     .children(ChildPolicy::default())
+//!     .build()?;
+//! # Ok((parent, child))
+//! # }
+//! ```
+//!
+//! Runnable: `child_jobs` (a parent and its children, printing each part) and
+//! `sharded_backfill` (a cursor walked in ranges with checkpoints), both with
+//! `cargo run -p uf-chronon --example <name> --features mem`.
+//!
 //! # Notes
 //!
 //! - **No default Cargo features** — enable `mem`, `sqlite`, `postgres`, `redis`, and/or `axum`
@@ -375,6 +438,8 @@
 //! | `sqlite_coordinator_daemon` / `sqlite_worker_daemon` | Coordinator–worker (local) | `sqlite` |
 //! | `coordinator_daemon` / `worker_daemon` | Coordinator–worker (Postgres+Redis) | `postgres,redis` |
 //! | `remote_http_client` | Remote HTTP client | `mem,axum` |
+//! | `child_jobs` | Parent spawns a child set | `mem` |
+//! | `sharded_backfill` | Sharded job with checkpoints | `mem` |
 //!
 //! Other examples: `script_macro`, `script_handle_job`, `run_now`, `embedded_tick`,
 //! `store_router_boot`, `postgres_boot`, `postgres_redis_boot`, `axum_host`, `axum_auth_wrap`,
@@ -398,15 +463,17 @@ pub mod prelude {
 
     pub use crate::script;
     pub use chronon_core::{
-        ChrononError, ContextFactory, Cursor, CursorOrder, CursorSource, Job, JobRevision,
-        JsonScriptContextFactory, NoOpContextFactory, NoOpScriptContext, OnShardFailure, Result,
-        Run, RunKey, RunStatus, RunTrigger, RunValues, ScheduleKind, SchedulerStore, Script,
+        ChildActor, ChildPolicy, ChildSetHandle, ChildSpec, ChrononError, ContextFactory, Cursor,
+        CursorOrder, CursorSource, Job, JobRevision, JsonScriptContextFactory, NoOpContextFactory,
+        NoOpScriptContext, OnChildFailure, OnParentRetry, OnShardFailure, ParentWaits, Result, Run,
+        RunKey, RunStatus, RunTrigger, RunValues, ScheduleKind, SchedulerStore, Script,
         ScriptContext, ScriptHandle, Sharding, StoreRouter, DEFAULT_STORE_NAME,
     };
     pub use chronon_executor::{Executor, ExecutorEvent, ScriptDescriptor, ScriptRegistry};
     pub use chronon_runtime::{
-        builder, resolve_remote_base_url, Chronon, ChrononBuilder, CoordinatorService,
-        DeploymentShape, JobSummary, RemoteCoordinatorClient, RunControlExt, ShardSetSummary,
+        builder, resolve_remote_base_url, ChildSpawner, Chronon, ChrononBuilder,
+        CoordinatorService, DeploymentShape, JobSummary, RemoteCoordinatorClient, RunControlExt,
+        ShardSetSummary,
     };
     pub use chronon_scheduler::{CronExpr, JobBuilder, Scheduler, SchedulerConfig};
 }

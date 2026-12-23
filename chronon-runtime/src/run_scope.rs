@@ -1,16 +1,19 @@
 //! Per-run script context: the host's context plus the run's [`RunValues`] and run control.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use chronon_core::store::SchedulerStore;
 use chronon_core::{
-    ChrononError, ContextFactory, Result, Run, RunControl, RunControlFuture, RunValues,
-    ScriptContext,
+    ChildSpec, ChrononError, ContextFactory, Result, Run, RunControl, RunControlFuture, RunValues,
+    ScriptContext, SpawnFuture,
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::sync::Mutex;
 use tracing::debug;
+
+use crate::spawn::{ChildSpawner, SpawnParent};
 
 /// Most keys a run can publish with [`RunControlExt::set_output`].
 pub const MAX_OUTPUT_KEYS: usize = 64;
@@ -60,7 +63,9 @@ impl RunScope {
 
     /// Wrap `inner` for `run`, publishing [`RunControlExt::set_output`] values to `store`.
     ///
-    /// Outputs start from the run's stored [`Run::outputs_json`].
+    /// Outputs start from the run's stored [`Run::outputs_json`]. Spawns made through this
+    /// scope can only give children the parent's own actor, since no host factory is there
+    /// to ask [`ContextFactory::may_act_as`].
     pub fn with_store(
         inner: Box<dyn ScriptContext>,
         values: RunValues,
@@ -69,15 +74,15 @@ impl RunScope {
     ) -> Self {
         Self {
             inner,
+            outputs: Some(OutputSink::new(store, None, run, values.clone())),
             values,
-            outputs: Some(OutputSink::new(store, run)),
         }
     }
 }
 
 /// Writes a run's outputs through [`SchedulerStore::set_run_outputs`], enforcing
 /// [`MAX_OUTPUT_KEYS`] and [`MAX_OUTPUT_BYTES`], and a shard run's checkpoints through
-/// [`SchedulerStore::set_shard_checkpoint`].
+/// [`SchedulerStore::set_shard_checkpoint`]. It also spawns the run's child sets.
 #[derive(Clone)]
 pub(crate) struct OutputSink(Arc<OutputSinkInner>);
 
@@ -87,21 +92,44 @@ struct OutputSinkInner {
     outputs: Mutex<Map<String, Value>>,
     /// Set id and index when the run is a shard of a sharded job.
     shard: Option<(String, u32)>,
+    /// Host factory, asked [`ContextFactory::may_act_as`] for child actors. `None` refuses
+    /// every child actor other than the parent's own.
+    factory: Option<Arc<dyn ContextFactory>>,
+    run: Run,
+    values: RunValues,
+    /// Whether a spawn by this run wrote a child set.
+    spawned: AtomicBool,
 }
 
 impl OutputSink {
-    pub(crate) fn new(store: Arc<dyn SchedulerStore>, run: &Run) -> Self {
+    pub(crate) fn new(
+        store: Arc<dyn SchedulerStore>,
+        factory: Option<Arc<dyn ContextFactory>>,
+        run: &Run,
+        values: RunValues,
+    ) -> Self {
         let outputs = run.outputs_json.as_object().cloned().unwrap_or_default();
+        // Child runs carry a set id and index too; only shard runs have shard values.
         let shard = run
             .child_set_id
             .clone()
-            .zip(run.child_index.and_then(|i| u32::try_from(i).ok()));
+            .zip(run.child_index.and_then(|i| u32::try_from(i).ok()))
+            .filter(|_| values.shard.is_some() || values.child.is_none());
         Self(Arc::new(OutputSinkInner {
             store,
             run_id: run.run_id.clone(),
             outputs: Mutex::new(outputs),
             shard,
+            factory,
+            run: run.clone(),
+            values,
+            spawned: AtomicBool::new(false),
         }))
+    }
+
+    /// Whether a spawn by this run wrote a child set.
+    pub(crate) fn spawned(&self) -> bool {
+        self.0.spawned.load(Ordering::Acquire)
     }
 }
 
@@ -152,6 +180,29 @@ impl RunControl for OutputSink {
                 "shard checkpoint saved"
             );
             Ok(())
+        })
+    }
+
+    fn spawn_children(&self, child_job: String, specs: Vec<ChildSpec>) -> SpawnFuture {
+        let inner = Arc::clone(&self.0);
+        Box::pin(async move {
+            // Children see the outputs as they are now; later writes don't reach this set.
+            let outputs = inner.outputs.lock().await.clone();
+            let parent = SpawnParent {
+                run: &inner.run,
+                values: &inner.values,
+                outputs,
+            };
+            let handle = crate::spawn::spawn_children(
+                &inner.store,
+                inner.factory.as_deref(),
+                &parent,
+                &child_job,
+                specs,
+            )
+            .await?;
+            inner.spawned.store(true, Ordering::Release);
+            Ok(handle)
         })
     }
 }
@@ -214,6 +265,12 @@ pub trait RunControlExt {
     /// - [`ChrononError::RunControlUnavailable`] when no coordinator is behind the context
     /// - the store's error when the write fails
     fn checkpoint(&self, value: impl Serialize) -> RunControlFuture;
+
+    /// Start a spawn of runs of the child job named `child_job`.
+    ///
+    /// The child job must be [`ScheduleKind::Child`](chronon_core::ScheduleKind::Child) of this
+    /// run's job. Finish with [`ChildSpawner::spawn`].
+    fn children(&self, child_job: impl Into<String>) -> ChildSpawner;
 }
 
 impl RunControlExt for dyn ScriptContext + '_ {
@@ -236,6 +293,10 @@ impl RunControlExt for dyn ScriptContext + '_ {
             Ok(value) => control.checkpoint(value),
             Err(e) => Box::pin(async move { Err(e.into()) }),
         }
+    }
+
+    fn children(&self, child_job: impl Into<String>) -> ChildSpawner {
+        ChildSpawner::new(self.run_control(), child_job.into())
     }
 }
 

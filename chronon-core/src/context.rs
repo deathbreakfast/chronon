@@ -25,6 +25,7 @@ use serde_json::Value;
 
 use crate::error::{ChrononError, Result};
 use crate::run_values::RunValues;
+use crate::spawn::{ChildSetHandle, ChildSpec};
 
 /// Opaque execution context for script handlers.
 ///
@@ -92,7 +93,18 @@ pub trait RunControl: Send + Sync {
             ))
         })
     }
+
+    /// Spawn a set of runs of `child_job` (by name), one per child in `specs`.
+    ///
+    /// The default returns [`ChrononError::RunControlUnavailable`].
+    fn spawn_children(&self, child_job: String, specs: Vec<ChildSpec>) -> SpawnFuture {
+        let _ = (child_job, specs);
+        Box::pin(async { Err(ChrononError::RunControlUnavailable) })
+    }
 }
+
+/// Boxed future returned by [`RunControl::spawn_children`].
+pub type SpawnFuture = Pin<Box<dyn Future<Output = Result<ChildSetHandle>> + Send + 'static>>;
 
 /// Builds a [`ScriptContext`] from JSON captured at enqueue time on the run.
 ///
@@ -145,6 +157,17 @@ pub trait ContextFactory: Send + Sync {
     /// cannot be decoded into application identity. Hosts should fail closed on untrusted
     /// or incomplete payloads.
     fn build(&self, actor_json: &Value) -> Result<Box<dyn ScriptContext>>;
+
+    /// Whether a run acting as `parent_actor` may start child runs acting as `child_actor`.
+    ///
+    /// Asked when a child job's policy picks each child's actor with
+    /// [`ChildActor::FromItem`](crate::ChildActor::FromItem) or
+    /// [`ChildActor::ServiceUser`](crate::ChildActor::ServiceUser). The default refuses; hosts
+    /// opt in by checking their own permissions.
+    fn may_act_as(&self, parent_actor: &Value, child_actor: &Value) -> bool {
+        let _ = (parent_actor, child_actor);
+        false
+    }
 }
 
 /// Identity reconstruction failure.

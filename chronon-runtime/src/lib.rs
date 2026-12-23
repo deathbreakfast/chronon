@@ -16,6 +16,7 @@
 //! See also: [`builder`] (alias for [`ChrononBuilder::new`]).
 
 mod builder;
+mod children;
 mod claim;
 mod coordinator;
 mod coordinator_service;
@@ -29,6 +30,7 @@ mod retry;
 mod run_scope;
 mod runtime;
 mod sharding;
+mod spawn;
 mod worker;
 
 pub use builder::{builder, ChrononBuilder, DeploymentShape};
@@ -38,3 +40,4 @@ pub use retry::finalize_failed_run;
 pub use run_scope::{RunControlExt, RunScope, MAX_OUTPUT_BYTES, MAX_OUTPUT_KEYS};
 pub use runtime::Chronon;
 pub use sharding::ShardSetSummary;
+pub use spawn::ChildSpawner;

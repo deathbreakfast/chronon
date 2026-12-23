@@ -51,7 +51,7 @@ async fn warn_update_run(
 /// [`ScriptContext::run`](chronon_core::ScriptContext::run) with `run_values`.
 async fn execute_script_catch_panic(
     executor: &Executor,
-    store: &Arc<dyn SchedulerStore>,
+    sink: &OutputSink,
     run: &chronon_core::models::Run,
     run_values: RunValues,
     job_name: String,
@@ -64,7 +64,7 @@ async fn execute_script_catch_panic(
     let context_factory: Arc<dyn ContextFactory> = Arc::new(RunScopeFactory::new(
         Arc::clone(&executor.context_factory),
         run_values,
-        Some(OutputSink::new(Arc::clone(store), run)),
+        Some(sink.clone()),
     ));
     let telemetry = Arc::clone(&executor.telemetry);
     let run_id_log = run_id.clone();
@@ -163,15 +163,16 @@ async fn prepare_script(
     Some(run_values)
 }
 
-/// Save a successful run and, for a shard, hand out the next range.
+/// Save a successful run and, for a shard, hand out the next range. A run that spawned a
+/// child set it waits for stays `Running`; a child run reports to its set.
 async fn finish_succeeded(
     store: &Arc<dyn SchedulerStore>,
     mut run: chronon_core::models::Run,
     job: &chronon_core::models::Job,
     logs: chronon_telemetry::CapturedLogs,
     duration_ms: i64,
+    spawned: bool,
 ) {
-    run.complete();
     run.duration_ms = Some(duration_ms);
     if logs.stdout_text.is_some() {
         run.stdout_text = logs.stdout_text;
@@ -179,10 +180,14 @@ async fn finish_succeeded(
     if logs.stderr_text.is_some() {
         run.stderr_text = logs.stderr_text;
     }
-    warn_update_run(store, &run, "failed to persist successful worker run").await;
-    if is_shard_run(&run, job) {
-        sharding::on_shard_done(store, &run, job).await;
+    if !is_shard_run(&run, job) {
+        crate::children::complete_run(store, run, spawned).await;
+        return;
     }
+    run.complete();
+    run.duration_ms = Some(duration_ms);
+    warn_update_run(store, &run, "failed to persist successful worker run").await;
+    sharding::on_shard_done(store, &run, job).await;
 }
 
 /// Save a failed run and queue its retry. For a shard with no retry left, apply the job's
@@ -292,11 +297,17 @@ async fn worker_slot(
 
             let started = Utc::now();
             let job_name = job.job_name.clone();
+            let sink = OutputSink::new(
+                Arc::clone(&store),
+                Some(Arc::clone(&executor.context_factory)),
+                &run,
+                run_values.clone(),
+            );
 
             let (status_result, logs) = match job.timeout_ms {
                 Some(ms) if ms > 0 => {
                     let exec =
-                        execute_script_catch_panic(&executor, &store, &run, run_values, job_name);
+                        execute_script_catch_panic(&executor, &sink, &run, run_values, job_name);
                     match timeout(Duration::from_millis(ms as u64), exec).await {
                         Ok(outcome) => (
                             outcome
@@ -312,7 +323,7 @@ async fn worker_slot(
                 }
                 _ => {
                     let outcome =
-                        execute_script_catch_panic(&executor, &store, &run, run_values, job_name)
+                        execute_script_catch_panic(&executor, &sink, &run, run_values, job_name)
                             .await;
                     (
                         outcome
@@ -332,7 +343,7 @@ async fn worker_slot(
                         1,
                     );
                     tracing::info!(duration_ms, "worker run completed");
-                    finish_succeeded(&store, run, &job, logs, duration_ms).await;
+                    finish_succeeded(&store, run, &job, logs, duration_ms, sink.spawned()).await;
                 }
                 Err((status, err)) => {
                     telemetry.record_counter(

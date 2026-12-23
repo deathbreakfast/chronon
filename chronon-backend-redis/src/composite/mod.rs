@@ -251,6 +251,39 @@ impl SchedulerStore for PostgresRedisSchedulerStore {
         self.sql.list_child_sets_for_run(parent_run_id).await
     }
 
+    async fn list_runs_in_set(
+        &self,
+        set_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<Run>> {
+        self.sql.list_runs_in_set(set_id, offset, limit).await
+    }
+
+    async fn cancel_queued_runs_in_set(
+        &self,
+        set_id: &str,
+        at: DateTime<Utc>,
+    ) -> Result<Vec<String>> {
+        // The Redis queue may still hold the ids; claim skips runs that are no longer queued.
+        self.sql.cancel_queued_runs_in_set(set_id, at).await
+    }
+
+    async fn list_runs_for_root(
+        &self,
+        root_run_id: &str,
+        job_id: &str,
+        status: Option<RunStatus>,
+    ) -> Result<Vec<Run>> {
+        self.sql
+            .list_runs_for_root(root_run_id, job_id, status)
+            .await
+    }
+
+    async fn take_waiting_run(&self, run_id: &str, by: &str) -> Result<bool> {
+        self.sql.take_waiting_run(run_id, by).await
+    }
+
     async fn record_child_result(&self, set_id: &str, outcome: ChildOutcome) -> Result<ChildSet> {
         self.sql.record_child_result(set_id, outcome).await
     }

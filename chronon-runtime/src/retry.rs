@@ -29,7 +29,7 @@
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
-use chronon_core::models::{Job, Run, RunStatus};
+use chronon_core::models::{ChildOutcome, Job, Run, RunStatus};
 use chronon_core::store::SchedulerStore;
 use chronon_core::{redact_credentials_in_text, sanitize_error_message, RunValues};
 use chronon_telemetry::CapturedLogs;
@@ -42,7 +42,9 @@ use tracing::{info, warn};
 /// [`RunStatus::Timeout`]).
 ///
 /// The retry keeps the run's place in a child or shard set (`child_set_id`, `child_index`) and
-/// its stored run values. Returns `true` when a retry run was queued.
+/// its stored run values. Returns `true` when a retry run was queued. When none is and the
+/// run is a child, its child set records the failure (which may settle the set and finish its
+/// parent).
 pub async fn finalize_failed_run(
     store: &Arc<dyn SchedulerStore>,
     mut run: Run,
@@ -82,6 +84,7 @@ pub async fn finalize_failed_run(
             max_attempts = policy.max_attempts,
             "retry policy exhausted or disabled; no further attempt"
         );
+        crate::children::on_child_final(store, &run, ChildOutcome::Failed).await;
         return false;
     }
 

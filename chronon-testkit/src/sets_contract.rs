@@ -21,6 +21,7 @@ pub async fn run_child_shard_contract(store: &dyn SchedulerStore) -> Result<()> 
     run_outputs_survive_update_run(store).await?;
     count_active_runs_counts_claimed_and_running(store).await?;
     shard_set_parent_takes_no_slot(store).await?;
+    child_set_run_queries(store).await?;
     Ok(())
 }
 
@@ -443,5 +444,104 @@ async fn shard_set_parent_takes_no_slot(store: &dyn SchedulerStore) -> Result<()
         .claim_next_queued("contract-shard-pool", "w1", Utc::now(), 60)
         .await?
         .is_none());
+    Ok(())
+}
+
+/// `list_runs_in_set`, `cancel_queued_runs_in_set`, `list_runs_for_root` and `take_waiting_run`.
+async fn child_set_run_queries(store: &dyn SchedulerStore) -> Result<()> {
+    let parent = "contract-queries-parent";
+    let job_id = "contract-queries-child-job";
+    let set = ChildSet::new(parent, job_id, 3);
+    let mut runs: Vec<Run> = (0..3)
+        .rev()
+        .map(|i| {
+            let mut run = child_run(job_id, &set.set_id, parent, i);
+            run.pool_id = Some("contract-queries".into());
+            run
+        })
+        .collect();
+    runs[0].root_run_id = Some("contract-queries-root".into());
+    let mut runs_sorted = runs.clone();
+    runs_sorted.sort_by_key(|r| r.child_index);
+    store.create_child_set_with_runs(&set, &runs).await?;
+
+    let listed = store.list_runs_in_set(&set.set_id, 0, 10).await?;
+    let indexes: Vec<_> = listed.iter().map(|r| r.child_index).collect();
+    assert_eq!(
+        indexes,
+        vec![Some(0), Some(1), Some(2)],
+        "ordered by child_index"
+    );
+    let page = store.list_runs_in_set(&set.set_id, 1, 1).await?;
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].run_id, runs_sorted[1].run_id);
+    assert_eq!(store.list_runs_in_set("missing-set", 0, 10).await?.len(), 0);
+
+    // Index 0 is running, so only 1 and 2 are canceled.
+    let mut running = runs_sorted[0].clone();
+    running.status = RunStatus::Running;
+    running.started_at = Some(Utc::now());
+    store.update_run(&running).await?;
+    let mut canceled = store
+        .cancel_queued_runs_in_set(&set.set_id, Utc::now())
+        .await?;
+    canceled.sort();
+    let mut expected = vec![runs_sorted[1].run_id.clone(), runs_sorted[2].run_id.clone()];
+    expected.sort();
+    assert_eq!(canceled, expected);
+    for id in &expected {
+        let run = store.get_run(id).await?.expect("run");
+        assert_eq!(run.status, RunStatus::Canceled);
+        assert!(run.finished_at.is_some());
+    }
+    assert_eq!(
+        store
+            .cancel_queued_runs_in_set(&set.set_id, Utc::now())
+            .await?
+            .len(),
+        0
+    );
+
+    // Indexes 0 (running) and 1 (canceled) have the parent as root; index 2 has its own root.
+    let under_parent = store.list_runs_for_root(parent, job_id, None).await?;
+    assert_eq!(under_parent.len(), 2);
+    let canceled_under_parent = store
+        .list_runs_for_root(parent, job_id, Some(RunStatus::Canceled))
+        .await?;
+    assert_eq!(canceled_under_parent.len(), 1);
+    assert_eq!(canceled_under_parent[0].child_index, Some(1));
+    let running_under_parent = store
+        .list_runs_for_root(parent, job_id, Some(RunStatus::Running))
+        .await?;
+    assert_eq!(running_under_parent.len(), 1);
+    assert_eq!(
+        store
+            .list_runs_for_root(parent, job_id, Some(RunStatus::Success))
+            .await?
+            .len(),
+        0
+    );
+    assert_eq!(
+        store
+            .list_runs_for_root(parent, "other-job", None)
+            .await?
+            .len(),
+        0
+    );
+    assert_eq!(
+        store
+            .list_runs_for_root("contract-queries-root", job_id, None)
+            .await?
+            .len(),
+        1
+    );
+
+    // A running run with no claimed_by can be taken once.
+    assert!(store.take_waiting_run(&running.run_id, "settler").await?);
+    assert!(!store.take_waiting_run(&running.run_id, "settler-2").await?);
+    let taken = store.get_run(&running.run_id).await?.expect("run");
+    assert_eq!(taken.claimed_by.as_deref(), Some("settler"));
+    assert!(!store.take_waiting_run(&runs_sorted[1].run_id, "x").await?);
+    assert!(!store.take_waiting_run("missing-run", "x").await?);
     Ok(())
 }

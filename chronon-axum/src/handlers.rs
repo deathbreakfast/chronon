@@ -17,8 +17,9 @@ use chronon_core::{
 
 use crate::auth::RequireAdmin;
 use crate::dto::{
-    JobActionRequest, JobResponse, ListJobsQuery, ListRunsQuery, ListShardRunsQuery, RunResponse,
-    ShardRunResponse, ShardSetResponse, UpsertJobRequest,
+    ChildSetResponse, JobActionRequest, JobResponse, ListJobsQuery, ListRunsQuery,
+    ListShardRunsQuery, PageQuery, RunResponse, ShardRunResponse, ShardSetResponse,
+    UpsertJobRequest,
 };
 use crate::handlers_common::{chronon_err, ApiResponse};
 use crate::state::ChrononState;
@@ -86,15 +87,33 @@ pub async fn upsert_job(
         None => Job::new(&req.job_name, &req.script_name),
     };
     job.enabled = req.enabled;
-    job.schedule_kind = match ScheduleKind::try_from(req.schedule_kind) {
+    job.schedule_kind = match req.schedule_kind.into_kind(req.parent_job_id.clone()) {
         Ok(kind) => kind,
         Err(e) => return chronon_err(&e),
     };
+    if let ScheduleKind::Child { ref parent_job_id } = job.schedule_kind {
+        if state.coordinator.get_job(parent_job_id).await.is_none() {
+            return chronon_err(&ChrononError::JobNotFound(parent_job_id.clone()));
+        }
+        if let Some(ref policy) = req.child_policy {
+            job.set_child_policy(policy);
+        } else if job.parent_limits_json.is_none() {
+            job.set_child_policy(&chronon_core::ChildPolicy::default());
+        }
+    } else if req.child_policy.is_some() {
+        return chronon_err(&ChrononError::ParamError(
+            "child_policy is only valid with schedule_kind 'child'".to_string(),
+        ));
+    }
     job.cron_expr = req.cron_expr.clone();
     job.timezone = req.timezone.clone();
     job.params_json = req.params.clone();
     job.concurrency = req.concurrency;
     job.on_busy = req.on_busy;
+    if matches!(job.schedule_kind, ScheduleKind::Child { .. }) {
+        // Spawned children always wait for a slot.
+        job.on_busy = chronon_core::OnBusy::Queue;
+    }
     job.timeout_ms = req.timeout_ms;
     if let Some(ref actor) = req.actor_json {
         if !actor.is_null() {
@@ -377,6 +396,43 @@ pub async fn list_shard_runs(
     match state
         .coordinator
         .list_shard_runs(&set_id, after.as_ref(), limit)
+        .await
+    {
+        Ok(runs) => (
+            StatusCode::OK,
+            Json(ApiResponse::ok(runs.into_iter().map(Into::into).collect())),
+        ),
+        Err(e) => chronon_err(&e),
+    }
+}
+
+/// `GET /runs/{id}/child-sets` — child sets the run spawned, oldest first.
+pub async fn list_child_sets(
+    _admin: RequireAdmin,
+    State(state): State<ChrononState>,
+    Path(run_id): Path<String>,
+) -> (StatusCode, Json<ApiResponse<Vec<ChildSetResponse>>>) {
+    match state.coordinator.list_child_sets(&run_id).await {
+        Ok(sets) => (
+            StatusCode::OK,
+            Json(ApiResponse::ok(sets.into_iter().map(Into::into).collect())),
+        ),
+        Err(e) => chronon_err(&e),
+    }
+}
+
+/// `GET /child-sets/{id}/runs` — one page of a set's runs, by place in the set.
+pub async fn list_set_runs(
+    _admin: RequireAdmin,
+    State(state): State<ChrononState>,
+    Path(set_id): Path<String>,
+    Query(query): Query<PageQuery>,
+) -> (StatusCode, Json<ApiResponse<Vec<RunResponse>>>) {
+    let offset = query.offset.unwrap_or(0);
+    let limit = clamp_list_limit(query.limit);
+    match state
+        .coordinator
+        .list_set_runs(&set_id, offset, limit)
         .await
     {
         Ok(runs) => (

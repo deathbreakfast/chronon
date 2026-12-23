@@ -23,7 +23,9 @@
 //! # Routes
 //!
 //! - `GET/POST /jobs/*` — list, upsert (by `job_name`), pause, resume, run now
-//! - `GET /runs/*` — list (limit capped at 1000) and fetch runs
+//! - `GET /runs/*` — list (limit capped at 1000) and fetch runs; `GET /runs/{id}/child-sets`
+//!   lists the child sets a run spawned
+//! - `GET /child-sets/{id}/runs` — one page of a child set's runs
 //! - `GET /scripts` — list registered scripts
 //! - `GET /jobs/{id}/revisions` — revision metadata with actor/params redacted
 //!
@@ -111,8 +113,9 @@ pub use auth::{
     StaticTokenAdminAuth, REQUIRE_ADMIN_AUTH_ENV,
 };
 pub use dto::{
-    JobActionRequest, JobResponse, ListJobsQuery, ListRunsQuery, ListShardRunsQuery, RunResponse,
-    ScheduleKindDto, ScriptResponse, ShardRunResponse, ShardSetResponse, UpsertJobRequest,
+    ChildSetResponse, JobActionRequest, JobResponse, ListJobsQuery, ListRunsQuery,
+    ListShardRunsQuery, PageQuery, RunResponse, ScheduleKindDto, ScriptResponse, ShardRunResponse,
+    ShardSetResponse, UpsertJobRequest,
 };
 pub use handlers_common::ApiResponse;
 pub use state::{ChrononState, ChrononStateBuilder, HttpUpsertActorProvider};
@@ -146,6 +149,8 @@ where
         .route("/runs/{id}", get(handlers::get_run))
         .route("/runs/{id}/shard-set", get(handlers::get_shard_set))
         .route("/shard-sets/{id}/runs", get(handlers::list_shard_runs))
+        .route("/runs/{id}/child-sets", get(handlers::list_child_sets))
+        .route("/child-sets/{id}/runs", get(handlers::list_set_runs))
         .route("/scripts", get(handlers::list_scripts))
 }
 

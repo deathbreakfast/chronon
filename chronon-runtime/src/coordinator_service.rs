@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use chrono::Utc;
-use chronon_core::models::{Job, JobRevision, Run, RunKey, RunStatus, ScheduleKind};
+use chronon_core::models::{ChildSet, Job, JobRevision, Run, RunKey, RunStatus, ScheduleKind};
 use chronon_core::store::SchedulerStore;
 use chronon_core::{
     fill_new_run, ChrononError, CursorFieldInfo, CursorSources, JobShape, Result, RunTrigger,
@@ -250,6 +250,30 @@ impl CoordinatorService {
     /// Load a single run by `run_id`.
     pub async fn get_run(&self, run_id: &str) -> Result<Option<Run>> {
         self.store.get_run(run_id).await
+    }
+
+    /// Child sets spawned by `run_id`, oldest first, with their settle counters.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error when the underlying store fails.
+    pub async fn list_child_sets(&self, run_id: &str) -> Result<Vec<ChildSet>> {
+        self.store.list_child_sets_for_run(run_id).await
+    }
+
+    /// One page of a child set's runs (every attempt), ordered by place in the set, then
+    /// attempt.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error when the underlying store fails.
+    pub async fn list_set_runs(
+        &self,
+        set_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<Run>> {
+        self.store.list_runs_in_set(set_id, offset, limit).await
     }
 
     /// Revision history for `job_id`, oldest first per store ordering.
