@@ -77,3 +77,22 @@ impl ShardSet {
         }
     }
 }
+
+/// Progress of one shard set, as shown on a sharded run's page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardSetSummary {
+    /// The stored set.
+    pub set: ShardSet,
+    /// Total number of shards when the cursor's end is known.
+    pub total: Option<u32>,
+    /// Shards whose latest run succeeded.
+    pub done: u32,
+    /// Shards whose latest run is claimed or running.
+    pub running: u32,
+    /// Shards whose latest run is queued, or that wait on a retry.
+    pub queued: u32,
+    /// Shards whose latest run failed with no retry left, or was canceled.
+    pub failed: u32,
+    /// The checkpoint furthest along the cursor, if any shard saved one.
+    pub furthest_checkpoint: Option<Value>,
+}

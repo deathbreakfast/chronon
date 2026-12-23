@@ -23,10 +23,10 @@ use chronon_core::models::{
     CursorOrder, Job, OnShardFailure, RetryPolicy, Run, RunStatus, ShardSet,
 };
 use chronon_core::store::SchedulerStore;
+pub use chronon_core::ShardSetSummary;
 use chronon_core::{
     ChrononError, CursorSources, ParentValues, Result, RunTrigger, RunValues, ShardValues,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::{debug, warn};
 
@@ -35,25 +35,6 @@ const SET_PAGE: usize = 500;
 
 /// Compare-and-set attempts before a hand-out gives up and leaves it to the next finisher.
 const MAX_CAS_ATTEMPTS: usize = 64;
-
-/// Progress of one shard set, as shown on a sharded run's page.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ShardSetSummary {
-    /// The stored set.
-    pub set: ShardSet,
-    /// Total number of shards when the cursor's end is known.
-    pub total: Option<u32>,
-    /// Shards whose latest run succeeded.
-    pub done: u32,
-    /// Shards whose latest run is claimed or running.
-    pub running: u32,
-    /// Shards whose latest run is queued, or that wait on a retry.
-    pub queued: u32,
-    /// Shards whose latest run failed with no retry left, or was canceled.
-    pub failed: u32,
-    /// The checkpoint furthest along the cursor, if any shard saved one.
-    pub furthest_checkpoint: Option<Value>,
-}
 
 /// Where one shard stands, from its latest run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

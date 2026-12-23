@@ -6,7 +6,8 @@ use chrono::Utc;
 use chronon_core::models::{Job, JobRevision, Run, RunKey, RunStatus, ScheduleKind};
 use chronon_core::store::SchedulerStore;
 use chronon_core::{
-    fill_new_run, ChrononError, CursorSources, JobShape, Result, RunTrigger, Template,
+    fill_new_run, ChrononError, CursorFieldInfo, CursorSources, JobShape, Result, RunTrigger,
+    Template,
 };
 use chronon_scheduler::{job_execution_pool_id, partition_hash_i64_for_job_id, CronExpr};
 use serde_json::Value;
@@ -27,6 +28,7 @@ use crate::sharding::{self, ShardSetSummary};
 /// | [`Self::list_jobs`] / [`Self::list_runs`] | Admin / HTTP list |
 /// | [`Self::get_shard_set`] / [`Self::list_shard_runs`] | A sharded run's progress and shards |
 /// | [`Self::pause_set`] / [`Self::resume_set`] | Stop and restart a shard set's hand-out |
+/// | [`Self::cursor_fields`] | Cursor fields a sharded job can walk |
 ///
 /// For remote processes that cannot share the store, use [`crate::RemoteCoordinatorClient`]
 /// against a host that mounts `chronon_router` (remote HTTP client topology).
@@ -383,6 +385,17 @@ impl CoordinatorService {
     pub async fn resume_set(&self, set_id: &str) -> Result<()> {
         sharding::resume_set(&self.store, set_id).await
     }
+
+    /// The cursor fields a sharded job can walk, with whether each is indexed and its bounds
+    /// today, sorted by field. Empty when no sources were given (see
+    /// [`Self::with_cursor_sources`]).
+    ///
+    /// # Errors
+    ///
+    /// The first error a [`CursorSource`](chronon_core::CursorSource) returns for its bounds.
+    pub async fn cursor_fields(&self) -> Result<Vec<CursorFieldInfo>> {
+        self.cursor_sources.describe().await
+    }
 }
 
 fn parse_run_status(s: &str) -> Option<RunStatus> {
@@ -411,6 +424,40 @@ mod tests {
         svc.upsert_job(job.clone()).await.unwrap();
         let run_id = svc.run_now(&job.job_id).await.unwrap();
         assert_ne!(run_id, "");
+    }
+
+    struct Ids;
+
+    #[async_trait::async_trait]
+    impl chronon_core::CursorSource for Ids {
+        async fn bounds(
+            &self,
+            _field: &str,
+        ) -> Result<Option<(serde_json::Value, serde_json::Value)>> {
+            Ok(Some((serde_json::json!(1), serde_json::json!(600_000))))
+        }
+        fn is_indexed(&self, field: &str) -> bool {
+            field == "Photo.id"
+        }
+    }
+
+    #[tokio::test]
+    async fn cursor_fields_lists_registered_sources() {
+        let svc = CoordinatorService::new(Arc::new(InMemorySchedulerStore::new()));
+        assert_eq!(svc.cursor_fields().await.unwrap(), Vec::new());
+        let mut sources = CursorSources::new();
+        sources.insert("Photo.id", Arc::new(Ids));
+        sources.insert("Photo.uploaded_at", Arc::new(Ids));
+        let svc = svc.with_cursor_sources(Arc::new(sources));
+        let fields = svc.cursor_fields().await.unwrap();
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0].field, "Photo.id");
+        assert!(fields[0].indexed);
+        assert!(!fields[1].indexed);
+        assert_eq!(
+            fields[0].bounds,
+            Some((serde_json::json!(1), serde_json::json!(600_000)))
+        );
     }
 
     /// A manual job with `concurrency` 1 and one run already claimed by `w1`.
