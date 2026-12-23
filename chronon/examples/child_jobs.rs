@@ -2,8 +2,8 @@
 //!
 //! The `reindex` parent publishes a snapshot time with `set_output`, then spawns 12 children of
 //! `reindex_part`, three at a time. Each child binds `child.index` and `child.count` and says
-//! which slice of the table it owns (`WHERE id % parts = part`), as of the parent's snapshot. The parent stays open until
-//! every child has finished.
+//! which slice of the table it owns (`WHERE id % parts = part`), as of the parent's snapshot.
+//! The parent stays open until every child has finished.
 //!
 //! Run: `cargo run -p uf-chronon --example child_jobs --features mem`
 
