@@ -160,6 +160,14 @@ macro_rules! delegate_scheduler_store {
                 self.$field.reclaim_expired_run_leases(now).await
             }
 
+            async fn delete_finished_runs_before(
+                &self,
+                cutoff: ::chrono::DateTime<::chrono::Utc>,
+                limit: usize,
+            ) -> ::chronon_core::Result<u64> {
+                self.$field.delete_finished_runs_before(cutoff, limit).await
+            }
+
             async fn set_run_outputs(
                 &self,
                 run_id: &str,

@@ -296,3 +296,49 @@ pub(super) fn reclaim_expired_run_leases(
     }
     Ok(reclaimed)
 }
+
+/// Retention delete; see [`SchedulerStore::delete_finished_runs_before`](chronon_core::SchedulerStore::delete_finished_runs_before).
+///
+/// A linear pass over every run: the in-memory store holds test and embedded-experiment
+/// volumes, so it keeps no separate index of finished runs.
+pub(super) fn delete_finished_runs_before(
+    store: &InMemorySchedulerStore,
+    cutoff: DateTime<Utc>,
+    limit: usize,
+) -> Result<u64> {
+    let deleted: Vec<String> = {
+        let mut runs = store.runs.write();
+        let unsettled_roots: HashSet<&str> = runs
+            .values()
+            .filter(|run| !run.status.is_terminal())
+            .map(|run| run.root_run_id.as_deref().unwrap_or(&run.run_id))
+            .collect();
+        let ids: Vec<String> = runs
+            .values()
+            .filter(|run| {
+                run.status.is_terminal()
+                    && run.finished_at.unwrap_or(run.scheduled_for) < cutoff
+                    && !unsettled_roots.contains(run.root_run_id.as_deref().unwrap_or(&run.run_id))
+            })
+            .take(limit)
+            .map(|run| run.run_id.clone())
+            .collect();
+        for id in &ids {
+            runs.remove(id);
+        }
+        ids
+    };
+    if deleted.is_empty() {
+        return Ok(0);
+    }
+    let deleted_set: HashSet<&str> = deleted.iter().map(String::as_str).collect();
+    store
+        .child_sets
+        .write()
+        .retain(|_, set| !deleted_set.contains(set.parent_run_id.as_str()));
+    store
+        .shard_sets
+        .write()
+        .retain(|_, set| !deleted_set.contains(set.parent_run_id.as_str()));
+    Ok(u64::try_from(deleted.len()).unwrap_or(u64::MAX))
+}

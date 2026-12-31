@@ -150,6 +150,14 @@ impl SchedulerStore for AuditingSchedulerStore {
         self.inner.reclaim_expired_run_leases(now).await
     }
 
+    async fn delete_finished_runs_before(
+        &self,
+        cutoff: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<u64> {
+        self.inner.delete_finished_runs_before(cutoff, limit).await
+    }
+
     async fn append_revision(&self, revision: &JobRevision) -> Result<()> {
         self.inner.append_revision(revision).await
     }

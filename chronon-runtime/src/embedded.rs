@@ -9,6 +9,7 @@ use chronon_scheduler::{run_coordinator_tick_loop, Scheduler};
 use chronon_telemetry::TelemetrySink;
 use tokio::sync::Notify;
 
+use crate::retention::{run_retention_loop, RunRetention};
 use crate::worker::run_worker_loop;
 
 /// Run coordinator tick and worker loops in one process until `shutdown` is notified.
@@ -19,6 +20,7 @@ pub async fn run_embedded_loops(
     executor: Arc<Executor>,
     telemetry: Arc<dyn TelemetrySink>,
     cursor_sources: Arc<CursorSources>,
+    retention: RunRetention,
     shutdown: Arc<Notify>,
 ) {
     scheduler.init_partitions().await;
@@ -46,6 +48,14 @@ pub async fn run_embedded_loops(
         )
         .await;
     });
+
+    // The embedded host is also the only node that could delete history.
+    tokio::spawn(run_retention_loop(
+        Arc::clone(&store),
+        retention,
+        Arc::new(AtomicBool::new(true)),
+        Arc::clone(&shutdown),
+    ));
 
     run_worker_loop(
         store,

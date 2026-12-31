@@ -40,6 +40,7 @@ Settings merge in this order (explicit builder values win over environment defau
 | Tick batch limit | — | `CHRONON_TICK_BATCH_LIMIT` | 500 |
 | Worker pool | — | `CHRONON_WORKER_POOL` | `"general"` |
 | Worker concurrency | — | `CHRONON_WORKER_CONCURRENCY` | 4 |
+| Run history kept | `.run_retention_days()` | `CHRONON_RUN_RETENTION_DAYS` (`0` keeps everything) | 30 days |
 
 ### Backend connection (not on `ChrononBuilder`)
 
@@ -49,7 +50,7 @@ Settings merge in this order (explicit builder values win over environment defau
 | SQLite | File path (`SqliteSchedulerStore::new`) or URL (`connect`, including `:memory:`) |
 | Redis overlay | URL to `RedisQueueLayer::connect`; optional `key_prefix` (default `chronon`); `CHRONON_REDIS_URL` / `CHRONON_TEST_REDIS_URL` in tests |
 
-Builder `.tick_interval_ms()` overrides `CHRONON_TICK_INTERVAL_MS`. Partition count and lease TTLs are read from the environment only — see `chronon-scheduler` rustdoc for the full env-var table.
+Builder `.tick_interval_ms()` overrides `CHRONON_TICK_INTERVAL_MS`, and `.run_retention_days()` overrides `CHRONON_RUN_RETENTION_DAYS`. Every 10 minutes the embedded host, or the elected coordinator leader, deletes finished runs older than the retention window; runs whose run tree still has work queued or running stay until it finishes. Partition count and lease TTLs are read from the environment only — see `chronon-scheduler` rustdoc for the full env-var table.
 
 ## How to run examples
 

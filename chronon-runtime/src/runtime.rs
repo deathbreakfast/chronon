@@ -13,6 +13,7 @@ use crate::coordinator::run_coordinator_loops;
 use crate::coordinator_service::CoordinatorService;
 use crate::embedded::run_embedded_loops;
 use crate::events::spawn_event_handler;
+use crate::retention::RunRetention;
 use crate::worker::run_worker_loop;
 
 /// Assembled Chronon runtime: store, scheduler, executor, and deployment loops.
@@ -59,6 +60,7 @@ pub struct Chronon {
     shutdown: Arc<Notify>,
     event_rx: Option<tokio::sync::mpsc::Receiver<chronon_executor::ExecutorEvent>>,
     cursor_sources: Arc<CursorSources>,
+    pub(crate) retention: RunRetention,
 }
 
 impl Chronon {
@@ -82,6 +84,7 @@ impl Chronon {
             shutdown,
             event_rx: Some(event_rx),
             cursor_sources,
+            retention: RunRetention::days(crate::DEFAULT_RUN_RETENTION_DAYS),
         }
     }
 
@@ -155,12 +158,13 @@ impl Chronon {
                     executor,
                     telemetry,
                     Arc::clone(&self.cursor_sources),
+                    self.retention,
                     shutdown,
                 )
                 .await;
             }
             DeploymentShape::CoordinatorOnly => {
-                run_coordinator_loops(scheduler, telemetry, shutdown).await;
+                run_coordinator_loops(scheduler, telemetry, self.retention, shutdown).await;
             }
             DeploymentShape::Worker(pool) => {
                 run_worker_loop(

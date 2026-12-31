@@ -85,6 +85,9 @@ impl SchedulerStore for EmptyStore {
     async fn reclaim_expired_run_leases(&self, _: DateTime<Utc>) -> Result<Vec<String>> {
         Ok(vec![])
     }
+    async fn delete_finished_runs_before(&self, _: DateTime<Utc>, _: usize) -> Result<u64> {
+        Ok(0)
+    }
     async fn append_revision(&self, _: &JobRevision) -> Result<()> {
         Ok(())
     }

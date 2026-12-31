@@ -13,6 +13,8 @@ use chronon_scheduler::{Scheduler, SchedulerConfig};
 use chronon_telemetry::{NoOpSink, TelemetrySink};
 use tokio::sync::{mpsc, Notify};
 
+use crate::retention::RunRetention;
+
 /// Named deployment assembly — process topology shape.
 ///
 /// Selected via [`ChrononBuilder`] fluent methods; drives which loops
@@ -107,6 +109,7 @@ pub struct ChrononBuilder {
     tick_interval_ms: u64,
     instance_id: Option<String>,
     cursor_sources: CursorSources,
+    run_retention_days: Option<u32>,
 }
 
 impl ChrononBuilder {
@@ -122,6 +125,7 @@ impl ChrononBuilder {
             tick_interval_ms: chronon_scheduler::tick_interval_ms_from_env(),
             instance_id: None,
             cursor_sources: CursorSources::new(),
+            run_retention_days: None,
         }
     }
 
@@ -217,6 +221,18 @@ impl ChrononBuilder {
         self
     }
 
+    /// Days of finished-run history to keep; `0` keeps it forever. Overrides
+    /// [`CHRONON_RUN_RETENTION_DAYS`](crate::RUN_RETENTION_DAYS_ENV), which defaults to
+    /// [`DEFAULT_RUN_RETENTION_DAYS`](crate::DEFAULT_RUN_RETENTION_DAYS).
+    ///
+    /// The embedded host, or the elected leader of a coordinator group, deletes finished runs
+    /// older than this every 10 minutes. Runs whose run tree still has work queued or running
+    /// are kept until it finishes. Worker-only nodes never delete.
+    pub fn run_retention_days(mut self, days: u32) -> Self {
+        self.run_retention_days = Some(days);
+        self
+    }
+
     /// Assemble [`crate::Chronon`]; returns [`ChrononError::Internal`] if store was not configured.
     pub fn build(self) -> Result<super::Chronon> {
         let store = self
@@ -259,7 +275,7 @@ impl ChrononBuilder {
             executor_concurrency_from_env(),
         ));
 
-        Ok(super::Chronon::new(
+        let mut chronon = super::Chronon::new(
             store,
             scheduler,
             executor,
@@ -267,7 +283,11 @@ impl ChrononBuilder {
             Arc::new(Notify::new()),
             event_rx,
             Arc::new(self.cursor_sources),
-        ))
+        );
+        chronon.retention = self
+            .run_retention_days
+            .map_or_else(RunRetention::from_env, RunRetention::days);
+        Ok(chronon)
     }
 }
 
@@ -322,5 +342,22 @@ mod tests {
             .build()
             .expect("build");
         assert_eq!(chronon.deployment, DeploymentShape::Embedded);
+    }
+
+    #[tokio::test]
+    async fn builder_run_retention_days_zero_turns_retention_off() {
+        let chronon = ChrononBuilder::new()
+            .scheduler_store(Arc::new(InMemorySchedulerStore::new()))
+            .run_retention_days(0)
+            .build()
+            .expect("build");
+        assert_eq!(chronon.retention.window, None);
+
+        let chronon = ChrononBuilder::new()
+            .scheduler_store(Arc::new(InMemorySchedulerStore::new()))
+            .run_retention_days(7)
+            .build()
+            .expect("build");
+        assert_eq!(chronon.retention.window, Some(chrono::Duration::days(7)));
     }
 }

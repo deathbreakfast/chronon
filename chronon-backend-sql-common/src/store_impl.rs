@@ -133,6 +133,14 @@ impl SchedulerStore for SqlSchedulerStore {
         runs::reclaim_expired_run_leases(self, now).await
     }
 
+    async fn delete_finished_runs_before(
+        &self,
+        cutoff: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<u64> {
+        runs::delete_finished_runs_before(self, cutoff, limit).await
+    }
+
     async fn set_run_outputs(&self, run_id: &str, outputs: &Value) -> Result<()> {
         sets::set_run_outputs(self, run_id, outputs).await
     }
