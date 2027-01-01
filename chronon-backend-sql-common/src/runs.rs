@@ -325,114 +325,46 @@ fn slot_free_predicate(run: &str) -> String {
     )
 }
 
-/// Pool filter for a claim, decided before the SQL is built.
-///
-/// A bound `? = 'general'` test inside the statement hides the pool from the planner, so
-/// SQLite skipped `chronon_run_queued_pool` and walked every past run instead.
-#[derive(Clone, Copy)]
-enum PoolFilter<'a> {
-    /// The `general` pool: rows with `pool_id = 'general'` or no pool at all.
-    General,
-    /// Any other pool, matched exactly.
-    Named(&'a str),
-}
-
-impl<'a> PoolFilter<'a> {
-    fn of(pool_id: &'a str) -> Self {
-        if pool_id == "general" {
-            Self::General
-        } else {
-            Self::Named(pool_id)
-        }
-    }
-
-    /// The pool predicate for the run aliased `{run}`. `Named` binds the pool id once.
-    fn predicate(self, run: &str) -> String {
-        match self {
-            Self::General => format!("({run}.pool_id = 'general' OR {run}.pool_id IS NULL)"),
-            Self::Named(_) => format!("{run}.pool_id = ?"),
-        }
-    }
-
-    /// The value `Named` binds, if any.
-    const fn bind_value(self) -> Option<&'a str> {
-        match self {
-            Self::General => None,
-            Self::Named(pool_id) => Some(pool_id),
-        }
-    }
-}
-
-/// Claim filters shared by every claim statement, for the run aliased `{run}` with pool
-/// predicate `pool`. Binds, in order: `now`, `now`, then whatever `pool` binds.
-fn claimable_predicate(run: &str, pool: &str) -> String {
+/// Claim filters shared by every claim statement, for the run aliased `{run}`. Binds, in order:
+/// `now`, `now`, `pool_id`, `pool_id`.
+fn claimable_predicate(run: &str) -> String {
     format!(
         "{run}.status = 'queued'
           AND {run}.scheduled_for <= ?
           AND ({run}.claim_lease_until IS NULL OR {run}.claim_lease_until <= ?)
-          AND {pool}
+          AND (
+            {run}.pool_id = ?
+            OR (? = 'general' AND ({run}.pool_id IS NULL OR {run}.pool_id = 'general'))
+          )
           AND {slot}",
         slot = slot_free_predicate(run)
     )
 }
 
-/// SQLite: the subquery that picks the earliest claimable run of `filter`'s pool.
-///
-/// Every branch is an equality on `pool_id` (or `pool_id IS NULL`) plus `status = 'queued'`,
-/// so it walks `chronon_run_queued_pool` in `scheduled_for` order. The `general` pool is two
-/// such branches joined with `UNION ALL`; the outer query keeps the earlier of their picks.
-/// Binds `now`, `now` and the pool id (if named) once per branch.
-#[doc(hidden)]
-pub fn sqlite_pick_next_sql(filter_general: bool) -> String {
-    let branch = |pool: &str| {
-        format!(
-            "SELECT * FROM (
-                SELECT r.run_id, r.scheduled_for FROM chronon_run r
-                WHERE {claimable}
-                ORDER BY r.scheduled_for ASC
-                LIMIT 1
-             )",
-            claimable = claimable_predicate("r", pool)
-        )
-    };
-    if filter_general {
-        format!(
-            "SELECT run_id FROM (
-                {general}
-                UNION ALL
-                {unset}
-             )
-             ORDER BY scheduled_for ASC
-             LIMIT 1",
-            general = branch("r.pool_id = 'general'"),
-            unset = branch("r.pool_id IS NULL"),
-        )
-    } else {
-        format!(
-            "SELECT run_id FROM ({named})",
-            named = branch("r.pool_id = ?")
-        )
-    }
-}
-
 /// SQLite: one conditional `UPDATE`. SQLite has a single writer, so the slot count and the
 /// claim can't interleave with another claim. Binds: `worker_id`, `lease_until`, then
-/// [`sqlite_pick_next_sql`]'s.
-fn sqlite_claim_next_sql(filter: PoolFilter<'_>) -> String {
+/// `claimable_predicate`'s.
+#[doc(hidden)]
+pub fn sqlite_claim_next_sql() -> String {
     format!(
         "UPDATE chronon_run SET
             status = 'claimed',
             claimed_by = ?,
             claim_lease_until = ?
-         WHERE run_id = ({pick})
+         WHERE run_id = (
+            SELECT r.run_id FROM chronon_run r
+            WHERE {claimable}
+            ORDER BY r.scheduled_for ASC
+            LIMIT 1
+         )
          RETURNING *",
-        pick = sqlite_pick_next_sql(matches!(filter, PoolFilter::General))
+        claimable = claimable_predicate("r")
     )
 }
 
 /// SQLite: claim one run by id. Binds: `worker_id`, `lease_until`, `run_id`, then
 /// [`claimable_predicate`]'s.
-fn sqlite_claim_by_id_sql(filter: PoolFilter<'_>) -> String {
+fn sqlite_claim_by_id_sql() -> String {
     format!(
         "UPDATE chronon_run SET
             status = 'claimed',
@@ -441,7 +373,7 @@ fn sqlite_claim_by_id_sql(filter: PoolFilter<'_>) -> String {
          WHERE run_id = ?
            AND {claimable}
          RETURNING *",
-        claimable = claimable_predicate("chronon_run", &filter.predicate("chronon_run"))
+        claimable = claimable_predicate("chronon_run")
     )
 }
 
@@ -461,35 +393,34 @@ const PG_CLAIM_ATTEMPTS: usize = 4;
 async fn sqlite_claim(
     pool: &sqlx::SqlitePool,
     target: ClaimTarget<'_>,
-    filter: PoolFilter<'_>,
+    pool_id: &str,
     worker_id: &str,
     now: DateTime<Utc>,
     lease_until: DateTime<Utc>,
 ) -> Result<Option<Run>> {
     let row = match target {
         ClaimTarget::Next => {
-            let sql = sqlite_claim_next_sql(filter);
-            let q = sqlx::query(&sql).bind(worker_id).bind(lease_until);
-            let q = match filter {
-                PoolFilter::General => q.bind(now).bind(now).bind(now).bind(now),
-                PoolFilter::Named(pool_id) => q.bind(now).bind(now).bind(pool_id),
-            };
-            q.fetch_optional(pool).await
+            sqlx::query(&sqlite_claim_next_sql())
+                .bind(worker_id)
+                .bind(lease_until)
+                .bind(now)
+                .bind(now)
+                .bind(pool_id)
+                .bind(pool_id)
+                .fetch_optional(pool)
+                .await
         }
         ClaimTarget::ById(run_id) => {
-            let sql = sqlite_claim_by_id_sql(filter);
-            let q = sqlx::query(&sql)
+            sqlx::query(&sqlite_claim_by_id_sql())
                 .bind(worker_id)
                 .bind(lease_until)
                 .bind(run_id)
                 .bind(now)
-                .bind(now);
-            match filter.bind_value() {
-                Some(pool_id) => q.bind(pool_id),
-                None => q,
-            }
-            .fetch_optional(pool)
-            .await
+                .bind(now)
+                .bind(pool_id)
+                .bind(pool_id)
+                .fetch_optional(pool)
+                .await
         }
     }
     .map_err(map_err)?;
@@ -505,17 +436,14 @@ async fn sqlite_claim(
 async fn postgres_claim(
     pool: &sqlx::PgPool,
     target: ClaimTarget<'_>,
-    filter: PoolFilter<'_>,
+    pool_id: &str,
     worker_id: &str,
     now: DateTime<Utc>,
     lease_until: DateTime<Utc>,
 ) -> Result<Option<Run>> {
     use sqlx::Row;
 
-    // One statement per pick: Postgres allows no row lock under `UNION`. The `general` pool's
-    // `OR` stays on `pool_id` alone, so the planner can still use the partial
-    // `chronon_run_queued_pool` index (a bitmap OR over two index scans of queued rows).
-    let claimable = claimable_predicate("r", &filter.predicate("r"));
+    let claimable = claimable_predicate("r");
     let pick_next = bind_sql(
         SqlDialect::Postgres,
         &format!(
@@ -537,22 +465,23 @@ async fn postgres_claim(
         let mut tx = pool.begin().await.map_err(map_err)?;
         let picked = match target {
             ClaimTarget::Next => {
-                let q = sqlx::query(&pick_next).bind(now).bind(now);
-                match filter.bind_value() {
-                    Some(pool_id) => q.bind(pool_id),
-                    None => q,
-                }
-                .fetch_optional(&mut *tx)
-                .await
+                sqlx::query(&pick_next)
+                    .bind(now)
+                    .bind(now)
+                    .bind(pool_id)
+                    .bind(pool_id)
+                    .fetch_optional(&mut *tx)
+                    .await
             }
             ClaimTarget::ById(run_id) => {
-                let q = sqlx::query(&pick_by_id).bind(run_id).bind(now).bind(now);
-                match filter.bind_value() {
-                    Some(pool_id) => q.bind(pool_id),
-                    None => q,
-                }
-                .fetch_optional(&mut *tx)
-                .await
+                sqlx::query(&pick_by_id)
+                    .bind(run_id)
+                    .bind(now)
+                    .bind(now)
+                    .bind(pool_id)
+                    .bind(pool_id)
+                    .fetch_optional(&mut *tx)
+                    .await
             }
         }
         .map_err(map_err)?;
@@ -620,13 +549,12 @@ async fn claim(
     lease_ttl_secs: i64,
 ) -> Result<Option<Run>> {
     let lease_until = now + Duration::seconds(lease_ttl_secs);
-    let filter = PoolFilter::of(pool_id);
     match &store.pool {
         crate::SqlPool::Sqlite(pool) => {
-            sqlite_claim(pool, target, filter, worker_id, now, lease_until).await
+            sqlite_claim(pool, target, pool_id, worker_id, now, lease_until).await
         }
         crate::SqlPool::Postgres(pool) => {
-            postgres_claim(pool, target, filter, worker_id, now, lease_until).await
+            postgres_claim(pool, target, pool_id, worker_id, now, lease_until).await
         }
     }
 }
@@ -784,8 +712,8 @@ const SET_DELETE_CHUNK: usize = 500;
 
 /// Delete one batch of finished runs and the sets they parented, in one transaction.
 macro_rules! delete_finished_runs_tx {
-    ($pool:expr, $dialect:expr, $cutoff:expr, $limit:expr) => {{
-        let mut tx = $pool.begin().await.map_err(map_err)?;
+    ($tx:expr, $dialect:expr, $cutoff:expr, $limit:expr) => {{
+        let mut tx = $tx;
         let delete_runs = bind_sql(
             $dialect,
             &format!("DELETE FROM chronon_run WHERE run_id IN ({PICK_FINISHED_RUNS_SQL}) RETURNING run_id"),
@@ -825,11 +753,15 @@ pub(crate) async fn delete_finished_runs_before(
     }
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let deleted = match &store.pool {
+        // Take SQLite's write lock up front: a deferred transaction that reads and then writes
+        // can fail with SQLITE_BUSY when a worker's claim commits in between.
         crate::SqlPool::Sqlite(pool) => {
-            delete_finished_runs_tx!(pool, store.dialect, cutoff, limit)
+            let tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(map_err)?;
+            delete_finished_runs_tx!(tx, store.dialect, cutoff, limit)
         }
         crate::SqlPool::Postgres(pool) => {
-            delete_finished_runs_tx!(pool, store.dialect, cutoff, limit)
+            let tx = pool.begin().await.map_err(map_err)?;
+            delete_finished_runs_tx!(tx, store.dialect, cutoff, limit)
         }
     };
     Ok(u64::try_from(deleted).unwrap_or(u64::MAX))

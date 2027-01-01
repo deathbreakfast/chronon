@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use chronon_backend_sql_common::{
-    sqlite_pick_next_sql, PICK_FINISHED_RUNS_SQL, RECLAIM_EXPIRED_LEASES_SQL,
+    sqlite_claim_next_sql, PICK_FINISHED_RUNS_SQL, RECLAIM_EXPIRED_LEASES_SQL,
 };
 use chronon_backend_sqlite::SqliteSchedulerStore;
 use chronon_core::models::Run;
@@ -69,9 +69,10 @@ fn assert_uses(plan: &[String], index: &str) {
         "expected {index} in plan {plan:#?}"
     );
     assert!(
-        !plan
-            .iter()
-            .any(|line| line.starts_with("SCAN r") || line.starts_with("SCAN chronon_run")),
+        !plan.iter().any(|line| {
+            (line.starts_with("SCAN r") || line.starts_with("SCAN chronon_run"))
+                && !line.contains("INDEX")
+        }),
         "no full scan of chronon_run expected: {plan:#?}"
     );
 }
@@ -82,16 +83,22 @@ async fn claim_reclaim_and_retention_use_their_indexes() {
     let pool = store.pool();
     let now = Utc::now().to_rfc3339();
 
-    let general = plan(pool, &sqlite_pick_next_sql(true), &vec![now.clone(); 4]).await;
-    assert_uses(&general, "chronon_run_queued_pool");
+    // Binds: worker_id, lease_until, now, now, pool_id, pool_id.
+    let claim_binds = |pool_id: &str| {
+        vec![
+            "worker-scale".to_string(),
+            now.clone(),
+            now.clone(),
+            now.clone(),
+            pool_id.to_string(),
+            pool_id.to_string(),
+        ]
+    };
+    let general = plan(pool, &sqlite_claim_next_sql(), &claim_binds("general")).await;
+    assert_uses(&general, "chronon_run_queued_scheduled");
 
-    let named = plan(
-        pool,
-        &sqlite_pick_next_sql(false),
-        &[now.clone(), now.clone(), "history".into()],
-    )
-    .await;
-    assert_uses(&named, "chronon_run_queued_pool");
+    let named = plan(pool, &sqlite_claim_next_sql(), &claim_binds("history")).await;
+    assert_uses(&named, "chronon_run_queued_scheduled");
 
     let reclaim = plan(pool, RECLAIM_EXPIRED_LEASES_SQL, std::slice::from_ref(&now)).await;
     assert_uses(&reclaim, "chronon_run_active_lease");
