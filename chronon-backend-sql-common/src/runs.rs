@@ -343,8 +343,9 @@ fn claimable_predicate(run: &str) -> String {
 
 /// SQLite: one conditional `UPDATE`. SQLite has a single writer, so the slot count and the
 /// claim can't interleave with another claim. Binds: `worker_id`, `lease_until`, then
-/// [`claimable_predicate`]'s.
-fn sqlite_claim_next_sql() -> String {
+/// `claimable_predicate`'s.
+#[doc(hidden)]
+pub fn sqlite_claim_next_sql() -> String {
     format!(
         "UPDATE chronon_run SET
             status = 'claimed',
@@ -652,13 +653,10 @@ pub(crate) async fn renew_run_lease(
     Ok(rows > 0)
 }
 
-pub(crate) async fn reclaim_expired_run_leases(
-    store: &SqlSchedulerStore,
-    now: DateTime<Utc>,
-) -> Result<Vec<String>> {
-    let sql = bind_sql(
-        store.dialect,
-        "UPDATE chronon_run SET
+/// Requeue runs whose worker lease ran out. The `status IN (...)` text matches the partial
+/// index `chronon_run_active_lease`, so the sweep reads only claimed and running runs.
+#[doc(hidden)]
+pub const RECLAIM_EXPIRED_LEASES_SQL: &str = "UPDATE chronon_run SET
             status = 'queued',
             claimed_by = NULL,
             claim_lease_until = NULL,
@@ -666,8 +664,13 @@ pub(crate) async fn reclaim_expired_run_leases(
          WHERE status IN ('claimed', 'running')
            AND claim_lease_until IS NOT NULL
            AND claim_lease_until <= ?
-         RETURNING run_id",
-    );
+         RETURNING run_id";
+
+pub(crate) async fn reclaim_expired_run_leases(
+    store: &SqlSchedulerStore,
+    now: DateTime<Utc>,
+) -> Result<Vec<String>> {
+    let sql = bind_sql(store.dialect, RECLAIM_EXPIRED_LEASES_SQL);
     let rows: Vec<(String,)> = match &store.pool {
         crate::SqlPool::Sqlite(pool) => sqlx::query_as(&sql)
             .bind(now)
@@ -681,4 +684,85 @@ pub(crate) async fn reclaim_expired_run_leases(
             .map_err(map_err)?,
     };
     Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
+/// Pick up to `limit` finished runs that ended before the cutoff and whose run tree is settled.
+/// Binds: `cutoff`, `limit`.
+///
+/// The `status IN (...)` and `COALESCE(...)` text matches the partial index
+/// `chronon_run_finished`. The tree checks read the primary key and `chronon_run_root_job`.
+#[doc(hidden)]
+pub const PICK_FINISHED_RUNS_SQL: &str = "SELECT r.run_id FROM chronon_run r
+         WHERE r.status IN ('success', 'failed', 'canceled', 'timeout')
+           AND COALESCE(r.finished_at, r.scheduled_for) < ?
+           AND NOT EXISTS (
+             SELECT 1 FROM chronon_run root
+             WHERE root.run_id = COALESCE(r.root_run_id, r.run_id)
+               AND root.status NOT IN ('success', 'failed', 'canceled', 'timeout')
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM chronon_run member
+             WHERE member.root_run_id = COALESCE(r.root_run_id, r.run_id)
+               AND member.status NOT IN ('success', 'failed', 'canceled', 'timeout')
+           )
+         LIMIT ?";
+
+/// Ids per `IN (...)` list when deleting set rows: well under SQLite's and Postgres' bind limits.
+const SET_DELETE_CHUNK: usize = 500;
+
+/// Delete one batch of finished runs and the sets they parented, in one transaction.
+macro_rules! delete_finished_runs_tx {
+    ($tx:expr, $dialect:expr, $cutoff:expr, $limit:expr) => {{
+        let mut tx = $tx;
+        let delete_runs = bind_sql(
+            $dialect,
+            &format!("DELETE FROM chronon_run WHERE run_id IN ({PICK_FINISHED_RUNS_SQL}) RETURNING run_id"),
+        );
+        let deleted: Vec<(String,)> = sqlx::query_as(&delete_runs)
+            .bind($cutoff)
+            .bind($limit)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(map_err)?;
+        for chunk in deleted.chunks(SET_DELETE_CHUNK) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            for table in ["chronon_child_set", "chronon_shard_set"] {
+                let sql = bind_sql(
+                    $dialect,
+                    &format!("DELETE FROM {table} WHERE parent_run_id IN ({marks})"),
+                );
+                let mut q = sqlx::query(&sql);
+                for (run_id,) in chunk {
+                    q = q.bind(run_id);
+                }
+                q.execute(&mut *tx).await.map_err(map_err)?;
+            }
+        }
+        tx.commit().await.map_err(map_err)?;
+        deleted.len()
+    }};
+}
+
+pub(crate) async fn delete_finished_runs_before(
+    store: &SqlSchedulerStore,
+    cutoff: DateTime<Utc>,
+    limit: usize,
+) -> Result<u64> {
+    if limit == 0 {
+        return Ok(0);
+    }
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let deleted = match &store.pool {
+        // Take SQLite's write lock up front: a deferred transaction that reads and then writes
+        // can fail with SQLITE_BUSY when a worker's claim commits in between.
+        crate::SqlPool::Sqlite(pool) => {
+            let tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(map_err)?;
+            delete_finished_runs_tx!(tx, store.dialect, cutoff, limit)
+        }
+        crate::SqlPool::Postgres(pool) => {
+            let tx = pool.begin().await.map_err(map_err)?;
+            delete_finished_runs_tx!(tx, store.dialect, cutoff, limit)
+        }
+    };
+    Ok(u64::try_from(deleted).unwrap_or(u64::MAX))
 }

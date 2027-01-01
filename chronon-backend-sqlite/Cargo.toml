@@ -21,6 +21,9 @@ chronon-core = { workspace = true }
 chrono = { workspace = true }
 sqlx = { workspace = true, features = ["sqlite"] }
 
+[dev-dependencies]
+tokio = { workspace = true }
+
 [package.metadata.cargo-machete]
 ignored = ["async-trait", "chrono"]
 

@@ -368,6 +368,7 @@ dependencies = [
  "chronon-backend-sql-common",
  "chronon-core",
  "sqlx",
+ "tokio",
 ]
 
 [[package]]

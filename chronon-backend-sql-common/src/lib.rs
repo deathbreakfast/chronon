@@ -58,6 +58,9 @@ pub use coordinator::LEADER_ROW_ID;
 pub use row::run_pool_key;
 pub use row::{row_to_worker, SchedulerLeaderRow};
 
+/// SQL text the SQLite backend's query-plan tests inspect. Not a stable API.
+#[doc(hidden)]
+pub use runs::{sqlite_claim_next_sql, PICK_FINISHED_RUNS_SQL, RECLAIM_EXPIRED_LEASES_SQL};
 /// JSON value type named by [`delegate_scheduler_store!`] so wrapper crates don't need a
 /// direct `serde_json` dependency.
 #[doc(hidden)]

@@ -212,6 +212,16 @@ async fn finish_failed(
     }
 }
 
+/// First wait after a claim finds nothing; a claim that finds a run resets to it.
+const IDLE_BACKOFF_MIN: Duration = Duration::from_millis(50);
+/// Longest wait between claims on an idle pool, so new work starts within about a second.
+const IDLE_BACKOFF_MAX: Duration = Duration::from_secs(1);
+
+/// Double the idle wait, up to [`IDLE_BACKOFF_MAX`].
+fn next_idle_backoff(current: Duration) -> Duration {
+    current.saturating_mul(2).min(IDLE_BACKOFF_MAX)
+}
+
 async fn worker_slot(
     store: Arc<dyn SchedulerStore>,
     executor: Arc<Executor>,
@@ -220,6 +230,7 @@ async fn worker_slot(
     pool: String,
     worker_id: String,
 ) {
+    let mut idle_backoff = IDLE_BACKOFF_MIN;
     loop {
         if env_flag("CHRONON_DISABLE_WORKER") || env_flag("CHRONON_INTERACTIVE") {
             sleep(Duration::from_secs(30)).await;
@@ -234,9 +245,11 @@ async fn worker_slot(
             .ok()
             .flatten()
         else {
-            sleep(Duration::from_millis(50)).await;
+            sleep(idle_backoff).await;
+            idle_backoff = next_idle_backoff(idle_backoff);
             continue;
         };
+        idle_backoff = IDLE_BACKOFF_MIN;
 
         let Some(job_id) = run.job_id.clone() else {
             run.fail("missing job_id");
@@ -431,5 +444,21 @@ pub async fn run_worker_loop(
                 heartbeat_worker(&store, &worker_id, &pool_id).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_backoff_doubles_from_50ms_to_a_1s_cap() {
+        let mut wait = IDLE_BACKOFF_MIN;
+        let mut seen = vec![wait.as_millis()];
+        for _ in 0..7 {
+            wait = next_idle_backoff(wait);
+            seen.push(wait.as_millis());
+        }
+        assert_eq!(seen, [50, 100, 200, 400, 800, 1000, 1000, 1000]);
     }
 }

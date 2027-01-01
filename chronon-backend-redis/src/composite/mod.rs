@@ -223,6 +223,16 @@ impl SchedulerStore for PostgresRedisSchedulerStore {
         Ok(ids)
     }
 
+    /// Finished runs live only in SQL; the Redis claim queue holds queued run ids, which this
+    /// never deletes.
+    async fn delete_finished_runs_before(
+        &self,
+        cutoff: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<u64> {
+        self.sql.delete_finished_runs_before(cutoff, limit).await
+    }
+
     async fn set_run_outputs(&self, run_id: &str, outputs: &Value) -> Result<()> {
         self.sql.set_run_outputs(run_id, outputs).await
     }

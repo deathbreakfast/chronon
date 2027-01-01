@@ -236,6 +236,24 @@ pub trait SchedulerStore: Send + Sync {
     /// `run_id` values so hybrid backends can re-enqueue claim queues.
     async fn reclaim_expired_run_leases(&self, now: DateTime<Utc>) -> Result<Vec<String>>;
 
+    /// Delete up to `limit` finished runs that ended before `cutoff`, for run-history retention.
+    ///
+    /// # Contract
+    ///
+    /// A run is deleted only when all of these hold:
+    ///
+    /// - its status is terminal ([`RunStatus::is_terminal`]);
+    /// - its `finished_at`, or `scheduled_for` when `finished_at` is unset, is before `cutoff`;
+    /// - its run tree is settled: the tree root (`root_run_id`, or the run itself when that is
+    ///   unset) and every run whose `root_run_id` is that root are terminal. A child of a parent
+    ///   that is still running, or a parent with a queued retry or child, stays.
+    ///
+    /// Child sets and shard sets whose parent run is deleted are deleted with it. Returns the
+    /// number of runs deleted, at most `limit`; callers repeat until it returns less than
+    /// `limit`. Queued, claimed and running runs are never touched.
+    async fn delete_finished_runs_before(&self, cutoff: DateTime<Utc>, limit: usize)
+        -> Result<u64>;
+
     /// Save the values a run published for its children ([`Run::outputs_json`]).
     ///
     /// # Contract

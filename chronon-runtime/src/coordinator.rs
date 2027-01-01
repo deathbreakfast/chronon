@@ -6,15 +6,19 @@ use chronon_scheduler::{run_coordinator_tick_loop, LeaderElector, Scheduler};
 use chronon_telemetry::TelemetrySink;
 use tokio::sync::Notify;
 
+use crate::retention::{run_retention_loop, RunRetention};
+
 /// Run leader election and coordinator tick loop until `shutdown` is notified.
 ///
 /// Called from [`Chronon::run`](crate::Chronon::run) for [`DeploymentShape::CoordinatorOnly`](crate::DeploymentShape::CoordinatorOnly).
-/// Only the elected leader ticks (owns every partition and scans for due jobs); other
+/// Only the elected leader ticks (owns every partition and scans for due jobs) and deletes
+/// finished runs past the retention window; other
 /// `CoordinatorOnly` replicas stay on standby, campaigning for the lease, ready to take
 /// over ticking automatically if the leader's lease lapses.
 pub async fn run_coordinator_loops(
     scheduler: Arc<Scheduler>,
     telemetry: Arc<dyn TelemetrySink>,
+    retention: RunRetention,
     shutdown: Arc<Notify>,
 ) {
     let assigner = scheduler.assigner();
@@ -25,6 +29,14 @@ pub async fn run_coordinator_loops(
         scheduler.instance_id().to_string(),
     ));
     let is_leader = elector.is_leader_flag();
+
+    // Only the elected leader deletes run history; standby replicas wait with the flag unset.
+    tokio::spawn(run_retention_loop(
+        scheduler.store(),
+        retention,
+        Arc::clone(&is_leader),
+        Arc::clone(&shutdown),
+    ));
 
     let election_shutdown = Arc::clone(&shutdown);
     let election_assigner = Arc::clone(&assigner);

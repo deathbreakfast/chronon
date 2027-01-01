@@ -2,9 +2,11 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, TimeZone};
 use chrono::{Duration, Utc};
 use chronon_core::models::{
-    Job, JobRevision, Run, RunStatus, ScheduleKind, Script, Worker, WorkerStatus,
+    ChildSet, Job, JobRevision, Run, RunStatus, ScheduleKind, Script, ShardSet, Worker,
+    WorkerStatus,
 };
 use chronon_core::store::SchedulerStore;
 use chronon_core::{ChrononError, Result};
@@ -46,6 +48,8 @@ pub async fn run_store_contract(store: Arc<dyn SchedulerStore>) -> Result<()> {
     revision_append_and_list(store_ref).await?;
     worker_register_and_heartbeat(store_ref).await?;
     run_once_double_claim_rejected(store_ref).await?;
+    claim_next_queued_skips_finished_history(store_ref).await?;
+    delete_finished_runs_before_keeps_active_and_unsettled(store_ref).await?;
     concurrent_claim_next_queued_exclusive(store).await?;
     Ok(())
 }
@@ -479,5 +483,168 @@ async fn concurrent_claim_next_queued_exclusive(store: Arc<dyn SchedulerStore>) 
     );
     let unique: HashSet<_> = all_run_ids.iter().collect();
     assert_eq!(unique.len(), prefill, "duplicate run_id claims detected");
+    Ok(())
+}
+
+/// Finished runs a claim must step over: the SQLite claim once walked every one of them.
+const HISTORY_RUNS: usize = 2_000;
+
+async fn claim_next_queued_skips_finished_history(store: &dyn SchedulerStore) -> Result<()> {
+    let now = Utc::now();
+    for i in 0..HISTORY_RUNS {
+        let pool = if i % 2 == 0 { None } else { Some("history") };
+        let mut run = queued_run("job-history", pool, now - Duration::days(1));
+        run.status = RunStatus::Success;
+        run.finished_at = Some(run.scheduled_for);
+        store.create_run(&run).await?;
+    }
+
+    let named = queued_run("job-history", Some("history"), now - Duration::minutes(1));
+    store.create_run(&named).await?;
+    let claimed = store
+        .claim_next_queued("history", "worker-history", now, 30)
+        .await?
+        .expect("queued run behind finished history");
+    assert_eq!(claimed.run_id, named.run_id);
+    assert!(store
+        .claim_next_queued("history", "worker-history", now, 30)
+        .await?
+        .is_none());
+
+    // Unset pool means `general`; ten years back keeps it ahead of other tests' runs.
+    let unset = queued_run("job-history-general", None, now - Duration::days(3650));
+    store.create_run(&unset).await?;
+    let claimed = store
+        .claim_next_queued("general", "worker-history", now, 30)
+        .await?
+        .expect("queued general run behind finished history");
+    assert_eq!(claimed.run_id, unset.run_id);
+    Ok(())
+}
+
+fn at_year(year: i32) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(year, 1, 1, 0, 0, 0)
+        .single()
+        .expect("valid date")
+}
+
+fn finished_run(status: RunStatus, scheduled_for: DateTime<Utc>) -> Run {
+    let mut run = Run::new("script-a", scheduled_for);
+    run.status = status;
+    run.finished_at = Some(scheduled_for);
+    run
+}
+
+fn in_tree(mut run: Run, root: &Run) -> Run {
+    run.root_run_id = Some(root.run_id.clone());
+    run.parent_run_id = Some(root.run_id.clone());
+    run
+}
+
+/// Fixtures sit in 2000 with a 2001 cutoff, so runs other contract checks create are never
+/// old enough to go.
+async fn delete_finished_runs_before_keeps_active_and_unsettled(
+    store: &dyn SchedulerStore,
+) -> Result<()> {
+    let old = at_year(2000);
+    let cutoff = at_year(2001);
+    let pool = Some("retention-contract");
+
+    let mut gone = Vec::new();
+    for status in [RunStatus::Success, RunStatus::Failed, RunStatus::Canceled] {
+        gone.push(finished_run(status, old));
+    }
+    // No finished_at: scheduled_for decides.
+    let mut timed_out = finished_run(RunStatus::Timeout, old);
+    timed_out.finished_at = None;
+    gone.push(timed_out);
+
+    // A settled tree goes whole, with the sets its root parented.
+    let settled_root = finished_run(RunStatus::Success, old);
+    let settled_child = in_tree(finished_run(RunStatus::Failed, old), &settled_root);
+    gone.push(settled_root.clone());
+    gone.push(settled_child);
+
+    let mut kept = Vec::new();
+    let queued = queued_run("job-retention", pool, old);
+    kept.push(queued);
+    for status in [RunStatus::Claimed, RunStatus::Running] {
+        let mut active = queued_run("job-retention", pool, old);
+        active.status = status;
+        active.claimed_by = Some("worker-retention".into());
+        kept.push(active);
+    }
+    // Scheduled long ago but finished after the cutoff.
+    let mut finished_late = finished_run(RunStatus::Success, old);
+    finished_late.finished_at = Some(at_year(2002));
+    kept.push(finished_late);
+    kept.push(finished_run(RunStatus::Success, at_year(2002)));
+
+    // A finished child whose root is still running.
+    let mut running_root = queued_run("job-retention", pool, old);
+    running_root.status = RunStatus::Running;
+    running_root.claimed_by = Some("worker-retention".into());
+    let child_of_running = in_tree(finished_run(RunStatus::Success, old), &running_root);
+    kept.push(running_root.clone());
+    kept.push(child_of_running);
+
+    // A finished root that still has a queued child (a retry or a waiting child).
+    let waiting_root = finished_run(RunStatus::Failed, old);
+    let waiting_child = in_tree(queued_run("job-retention", pool, old), &waiting_root);
+    kept.push(waiting_root);
+    kept.push(waiting_child);
+
+    for run in gone.iter().chain(&kept) {
+        store.create_run(run).await?;
+    }
+    let settled_children = ChildSet::new(&settled_root.run_id, "job-retention", 1);
+    store
+        .create_child_set_with_runs(&settled_children, &[])
+        .await?;
+    let settled_shards = ShardSet::new(&settled_root.run_id, "job-retention", "id", json!(0), 10);
+    store.create_shard_set(&settled_shards).await?;
+    let open_children = ChildSet::new(&running_root.run_id, "job-retention", 1);
+    store
+        .create_child_set_with_runs(&open_children, &[])
+        .await?;
+
+    assert_eq!(store.delete_finished_runs_before(cutoff, 0).await?, 0);
+
+    let limit = 2;
+    let first = store.delete_finished_runs_before(cutoff, limit).await?;
+    assert_eq!(first, 2, "a batch fills when enough runs qualify");
+    let mut rounds = 0;
+    loop {
+        let deleted = store.delete_finished_runs_before(cutoff, limit).await?;
+        assert!(deleted <= 2, "a batch never exceeds its limit");
+        if deleted < 2 {
+            break;
+        }
+        rounds += 1;
+        assert!(rounds < 100, "retention never drained");
+    }
+
+    for run in &gone {
+        assert!(
+            store.get_run(&run.run_id).await?.is_none(),
+            "{:?} run {} should be deleted",
+            run.status,
+            run.run_id
+        );
+    }
+    for run in &kept {
+        assert!(
+            store.get_run(&run.run_id).await?.is_some(),
+            "{:?} run {} should be kept",
+            run.status,
+            run.run_id
+        );
+    }
+    assert!(store
+        .get_child_set(&settled_children.set_id)
+        .await?
+        .is_none());
+    assert!(store.get_shard_set(&settled_shards.set_id).await?.is_none());
+    assert!(store.get_child_set(&open_children.set_id).await?.is_some());
     Ok(())
 }
