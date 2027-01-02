@@ -134,6 +134,7 @@ pub(crate) async fn spawn_children(
         let mut runs = Vec::with_capacity(entries.len());
         for entry in entries {
             let actor = child_actor(factory, parent.run, &policy.actor, entry.item.as_ref())
+                .await
                 .map_err(|e| match e {
                     ActorError::Missing => refuse(SpawnRefusal::ActorMissing),
                     ActorError::NotAllowed => ChrononError::ActorNotAllowed {
@@ -331,7 +332,7 @@ enum ActorError {
 ///
 /// The parent's own actor is always allowed. Any other needs the host's `may_act_as`, and a
 /// System actor is never handed to a child of a parent that isn't System.
-fn child_actor(
+async fn child_actor(
     factory: Option<&dyn ContextFactory>,
     parent: &Run,
     rule: &ChildActor,
@@ -353,7 +354,7 @@ fn child_actor(
         return Err(ActorError::NotAllowed);
     }
     match factory {
-        Some(factory) if factory.may_act_as(&parent.actor_json, &actor) => Ok(actor),
+        Some(factory) if factory.may_act_as(&parent.actor_json, &actor).await => Ok(actor),
         _ => Err(ActorError::NotAllowed),
     }
 }
@@ -396,6 +397,7 @@ fn child_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chronon_core::ActAsFuture;
 
     #[test]
     fn count_expands_to_indexes() {
@@ -427,37 +429,74 @@ mod tests {
         fn build(&self, _: &Value) -> Result<Box<dyn chronon_core::ScriptContext>> {
             Err(ChrononError::Identity("unused".into()))
         }
-        fn may_act_as(&self, _: &Value, _: &Value) -> bool {
-            true
+        fn may_act_as<'a>(&'a self, _: &'a Value, _: &'a Value) -> ActAsFuture<'a> {
+            Box::pin(async {
+                tokio::task::yield_now().await;
+                true
+            })
         }
     }
 
-    #[test]
-    fn child_actor_rules() {
+    struct Deny;
+    impl ContextFactory for Deny {
+        fn build(&self, _: &Value) -> Result<Box<dyn chronon_core::ScriptContext>> {
+            Err(ChrononError::Identity("unused".into()))
+        }
+        fn may_act_as<'a>(&'a self, _: &'a Value, _: &'a Value) -> ActAsFuture<'a> {
+            Box::pin(async {
+                tokio::task::yield_now().await;
+                false
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn awaited_refusal_is_not_allowed() {
+        let mut parent = Run::new("s", Utc::now());
+        parent.actor_json = json!({"User": "u1"});
+        let item = json!({"actor": {"User": "u2"}});
+        assert!(matches!(
+            child_actor(
+                Some(&Deny),
+                &parent,
+                &ChildActor::FromItem("actor".into()),
+                Some(&item)
+            )
+            .await,
+            Err(ActorError::NotAllowed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn child_actor_rules() {
         let mut parent = Run::new("s", Utc::now());
         parent.actor_json = json!({"User": "u1"});
         let item = json!({"actor": {"User": "u2"}});
         assert_eq!(
-            child_actor(None, &parent, &ChildActor::Inherit, None).ok(),
+            child_actor(None, &parent, &ChildActor::Inherit, None)
+                .await
+                .ok(),
             Some(json!({"User": "u1"}))
         );
         let from_item = ChildActor::FromItem("actor".into());
         assert!(matches!(
-            child_actor(None, &parent, &from_item, Some(&item)),
+            child_actor(None, &parent, &from_item, Some(&item)).await,
             Err(ActorError::NotAllowed)
         ));
         assert!(matches!(
-            child_actor(None, &parent, &from_item, Some(&json!({}))),
+            child_actor(None, &parent, &from_item, Some(&json!({}))).await,
             Err(ActorError::Missing)
         ));
         assert_eq!(
-            child_actor(Some(&Allow), &parent, &from_item, Some(&item)).ok(),
+            child_actor(Some(&Allow), &parent, &from_item, Some(&item))
+                .await
+                .ok(),
             Some(json!({"User": "u2"}))
         );
         // Even an allowing host can't hand a child System when the parent isn't System.
         let system = json!({"actor": {"System": {}}});
         assert!(matches!(
-            child_actor(Some(&Allow), &parent, &from_item, Some(&system)),
+            child_actor(Some(&Allow), &parent, &from_item, Some(&system)).await,
             Err(ActorError::NotAllowed)
         ));
         assert_eq!(
@@ -467,6 +506,7 @@ mod tests {
                 &ChildActor::ServiceUser("svc".into()),
                 None
             )
+            .await
             .ok(),
             Some(json!({"ServiceUser": "svc"}))
         );

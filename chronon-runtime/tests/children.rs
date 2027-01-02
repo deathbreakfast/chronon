@@ -13,8 +13,9 @@ use chronon_backend_mem::InMemorySchedulerStore;
 use chronon_core::models::{Job, OnBusy, Run, RunStatus, ScheduleKind};
 use chronon_core::store::SchedulerStore;
 use chronon_core::{
-    ChildActor, ChildPolicy, ChildSpec, ChrononError, ContextFactory, JsonScriptContextFactory,
-    OnChildFailure, OnParentRetry, ParentWaits, Result, RetryPolicy, ScriptContext, SpawnRefusal,
+    ActAsFuture, ChildActor, ChildPolicy, ChildSpec, ChrononError, ContextFactory,
+    JsonScriptContextFactory, OnChildFailure, OnParentRetry, ParentWaits, Result, RetryPolicy,
+    ScriptContext, SpawnRefusal,
 };
 use chronon_executor::{ScriptDescriptor, ScriptRegistry};
 use chronon_runtime::{ChrononBuilder, CoordinatorService, RunControlExt};
@@ -100,8 +101,8 @@ impl ContextFactory for AllowAll {
         JsonScriptContextFactory.build(actor_json)
     }
 
-    fn may_act_as(&self, _parent: &Value, _child: &Value) -> bool {
-        true
+    fn may_act_as<'a>(&'a self, _parent: &'a Value, _child: &'a Value) -> ActAsFuture<'a> {
+        Box::pin(std::future::ready(true))
     }
 }
 

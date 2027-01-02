@@ -55,8 +55,8 @@ pub use actor_policy::{
     ActorJsonPolicy, EnqueueTrust, RejectExternalPrivilegedActor,
 };
 pub use context::{
-    ContextFactory, IdentityError, JsonScriptContextFactory, NoOpContextFactory, NoOpScriptContext,
-    RunControl, RunControlFuture, ScriptContext, SpawnFuture,
+    ActAsFuture, ContextFactory, IdentityError, JsonScriptContextFactory, NoOpContextFactory,
+    NoOpScriptContext, RunControl, RunControlFuture, ScriptContext, SpawnFuture,
 };
 pub use cursor::{CursorFieldInfo, CursorSource, CursorSources};
 pub use error::{ChrononError, Result, TemplateErrorReason};

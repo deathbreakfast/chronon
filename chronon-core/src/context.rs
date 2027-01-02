@@ -27,6 +27,9 @@ use crate::error::{ChrononError, Result};
 use crate::run_values::RunValues;
 use crate::spawn::{ChildSetHandle, ChildSpec};
 
+/// Future returned by [`ContextFactory::may_act_as`].
+pub type ActAsFuture<'a> = Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+
 /// Opaque execution context for script handlers.
 ///
 /// The runtime passes this as the first argument to `#[chronon::script]` handlers and to
@@ -163,10 +166,15 @@ pub trait ContextFactory: Send + Sync {
     /// Asked when a child job's policy picks each child's actor with
     /// [`ChildActor::FromItem`](crate::ChildActor::FromItem) or
     /// [`ChildActor::ServiceUser`](crate::ChildActor::ServiceUser). The default refuses; hosts
-    /// opt in by checking their own permissions.
-    fn may_act_as(&self, parent_actor: &Value, child_actor: &Value) -> bool {
+    /// opt in by checking their own permissions. The check is async so a host can ask a
+    /// permission store (for example Gauge) without blocking a worker thread.
+    fn may_act_as<'a>(
+        &'a self,
+        parent_actor: &'a Value,
+        child_actor: &'a Value,
+    ) -> ActAsFuture<'a> {
         let _ = (parent_actor, child_actor);
-        false
+        Box::pin(std::future::ready(false))
     }
 }
 
